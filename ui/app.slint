@@ -11,6 +11,13 @@ export struct ClipItemUI {
     time: string,
 }
 
+export struct ShortcutItemUI {
+    name: string,
+    keys: string,
+    desc: string,
+    enabled: bool,
+}
+
 // ---------- Fluent 侧边导航项 ----------
 
 component NavItem inherits Rectangle {
@@ -118,6 +125,11 @@ export component SettingsWindow inherits Window {
     in-out property <bool> picker-enabled: true;
     in-out property <int> picker-format: 0; // 0 HEX, 1 RGB
     in-out property <bool> topmost-enabled: true;
+    in-out property <bool> ruler-enabled: true;
+    in-out property <bool> shortcut-guide-enabled: true;
+    in-out property <bool> mouse-find-enabled: true;
+    in-out property <bool> mouse-click-highlight: false;
+    in-out property <bool> crop-lock-enabled: true;
     in-out property <bool> awake-active: false;
     in-out property <bool> autostart: false;
     in property <string> hotkey-warning: "";
@@ -126,6 +138,10 @@ export component SettingsWindow inherits Window {
     callback config-changed();
     callback clear-history();
     callback toggle-awake(bool);
+    callback open-shortcut-guide();
+    callback start-ruler();
+    callback find-mouse();
+    callback start-crop-lock();
 
     HorizontalLayout {
         // 侧边栏
@@ -157,8 +173,9 @@ export component SettingsWindow inherits Window {
                 NavItem { label: "吸色器"; glyph: "\u{E790}"; active: root.page == 3; clicked => { root.page = 3; } }
                 NavItem { label: "窗口置顶"; glyph: "\u{E718}"; active: root.page == 4; clicked => { root.page = 4; } }
                 NavItem { label: "阻止休眠"; glyph: "\u{E823}"; active: root.page == 5; clicked => { root.page = 5; } }
+                NavItem { label: "扩展工具"; glyph: "\u{E945}"; active: root.page == 6; clicked => { root.page = 6; } }
                 Rectangle { vertical-stretch: 1; }
-                NavItem { label: "关于"; glyph: "\u{E946}"; active: root.page == 6; clicked => { root.page = 6; } }
+                NavItem { label: "关于"; glyph: "\u{E946}"; active: root.page == 7; clicked => { root.page = 7; } }
             }
         }
 
@@ -315,10 +332,71 @@ export component SettingsWindow inherits Window {
 
                     if root.page == 6: VerticalLayout {
                         spacing: 10px;
+                        PageTitle { title: "扩展工具"; desc: "屏幕测量、快捷键发现、鼠标定位和静态截图窗口。"; }
+                        SettingCard {
+                            title: "屏幕尺";
+                            subtitle: "快捷键：Win + Ctrl + Shift + M";
+                            Switch {
+                                checked <=> root.ruler-enabled;
+                                toggled => { root.config-changed(); }
+                            }
+                            Button {
+                                text: "打开";
+                                clicked => { root.start-ruler(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "快捷键面板";
+                            subtitle: "快捷键：Win + Shift + /";
+                            Switch {
+                                checked <=> root.shortcut-guide-enabled;
+                                toggled => { root.config-changed(); }
+                            }
+                            Button {
+                                text: "打开";
+                                clicked => { root.open-shortcut-guide(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "查找鼠标";
+                            subtitle: "快捷键：Win + Shift + F";
+                            Switch {
+                                checked <=> root.mouse-find-enabled;
+                                toggled => { root.config-changed(); }
+                            }
+                            Button {
+                                text: "定位";
+                                clicked => { root.find-mouse(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "鼠标点击高亮";
+                            subtitle: "开启后左键、右键、中键点击会显示短暂圆环";
+                            Switch {
+                                checked <=> root.mouse-click-highlight;
+                                toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "静态截图窗口";
+                            subtitle: "快捷键：Win + Ctrl + Shift + S";
+                            Switch {
+                                checked <=> root.crop-lock-enabled;
+                                toggled => { root.config-changed(); }
+                            }
+                            Button {
+                                text: "截取";
+                                clicked => { root.start-crop-lock(); }
+                            }
+                        }
+                    }
+
+                    if root.page == 7: VerticalLayout {
+                        spacing: 10px;
                         PageTitle { title: "关于"; desc: ""; }
                         SettingCard {
                             title: "RCopy v0.1.0";
-                            subtitle: "基于 Rust + Slint 的 Win11 系统增强工具，无 WebView、低内存占用。\n\n快捷键一览：\nWin + V — 剪贴板历史\nWin + Shift + T — 截图 OCR\nWin + Shift + C — 吸色器\nWin + Ctrl + T — 窗口置顶";
+                            subtitle: "基于 Rust + Slint 的 Win11 系统增强工具，无 WebView、低内存占用。\n\n快捷键一览：\nWin + V — 剪贴板历史\nWin + Shift + T — 截图 OCR\nWin + Shift + C — 吸色器\nWin + Ctrl + T — 窗口置顶\nWin + Ctrl + Shift + M — 屏幕尺\nWin + Shift + / — 快捷键面板\nWin + Shift + F — 查找鼠标\nWin + Ctrl + Shift + S — 静态截图窗口";
                         }
                     }
                 }
@@ -636,6 +714,225 @@ export component OcrOverlay inherits Window {
     }
 }
 
+// ---------- 屏幕尺遮罩 ----------
+
+export component RulerOverlay inherits Window {
+    title: "RCopyRulerOverlay";
+    no-frame: true;
+    always-on-top: true;
+    background: black;
+    forward-focus: fs;
+
+    in property <image> shot;
+    in property <float> dpr: 1.0;
+    in-out property <bool> measuring: false;
+    in-out property <length> ax;
+    in-out property <length> ay;
+    in-out property <length> cx;
+    in-out property <length> cy;
+
+    property <length> rx: Math.min(root.ax, root.cx);
+    property <length> ry: Math.min(root.ay, root.cy);
+    property <length> rw: Math.max(root.ax, root.cx) - Math.min(root.ax, root.cx);
+    property <length> rh: Math.max(root.ay, root.cy) - Math.min(root.ay, root.cy);
+
+    callback done(length, length, length, length);
+    callback cancel();
+
+    Image {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+        source: root.shot;
+        image-fit: fill;
+    }
+
+    Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: #0000003f; }
+
+    if root.measuring: Rectangle {
+        x: root.rx; y: root.ry;
+        width: root.rw; height: root.rh;
+        border-width: 1px;
+        border-color: #4cc2ff;
+        background: #0078d418;
+    }
+
+    if root.measuring: Rectangle {
+        x: root.rx;
+        y: root.ry + root.rh + 8px < root.height - 28px ? root.ry + root.rh + 8px : root.ry - 28px;
+        width: measure-text.preferred-width + 14px;
+        height: 22px;
+        border-radius: 5px;
+        background: #000000bb;
+        measure-text := Text {
+            text: Math.round(root.rw / 1px * root.dpr) + " × " + Math.round(root.rh / 1px * root.dpr) + " px";
+            color: white;
+            font-size: 12px;
+        }
+    }
+
+    if !root.measuring: Rectangle {
+        x: (root.width - hint.preferred-width) / 2 - 16px;
+        y: 40px;
+        width: hint.preferred-width + 32px;
+        height: 36px;
+        border-radius: 18px;
+        background: #000000aa;
+        hint := Text {
+            text: "拖动测量屏幕区域 · Esc / 右键取消";
+            color: white;
+            font-size: 13px;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: crosshair;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.measuring = true;
+                root.ax = self.mouse-x;
+                root.ay = self.mouse-y;
+                root.cx = self.mouse-x;
+                root.cy = self.mouse-y;
+            }
+            if (ev.kind == PointerEventKind.move && root.measuring) {
+                root.cx = self.mouse-x;
+                root.cy = self.mouse-y;
+            }
+            if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.measuring) {
+                if (root.rw > 4px && root.rh > 4px) {
+                    root.done(root.rx, root.ry, root.rw, root.rh);
+                } else {
+                    root.measuring = false;
+                }
+            }
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.cancel();
+            }
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// ---------- 静态截图框选遮罩 ----------
+
+export component CropLockOverlay inherits Window {
+    title: "RCopyCropLockOverlay";
+    no-frame: true;
+    always-on-top: true;
+    background: black;
+    forward-focus: fs;
+
+    in property <image> shot;
+    in property <float> dpr: 1.0;
+    in-out property <bool> selecting: false;
+    in-out property <length> ax;
+    in-out property <length> ay;
+    in-out property <length> cx;
+    in-out property <length> cy;
+
+    property <length> rx: Math.min(root.ax, root.cx);
+    property <length> ry: Math.min(root.ay, root.cy);
+    property <length> rw: Math.max(root.ax, root.cx) - Math.min(root.ax, root.cx);
+    property <length> rh: Math.max(root.ay, root.cy) - Math.min(root.ay, root.cy);
+
+    callback done(length, length, length, length);
+    callback cancel();
+
+    Image {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+        source: root.shot;
+        image-fit: fill;
+    }
+
+    Rectangle { x: 0; y: 0; width: 100%; height: root.selecting ? root.ry : root.height; background: #00000059; }
+    if root.selecting: Rectangle { x: 0; y: root.ry + root.rh; width: 100%; height: root.height - root.ry - root.rh; background: #00000059; }
+    if root.selecting: Rectangle { x: 0; y: root.ry; width: root.rx; height: root.rh; background: #00000059; }
+    if root.selecting: Rectangle { x: root.rx + root.rw; y: root.ry; width: root.width - root.rx - root.rw; height: root.rh; background: #00000059; }
+
+    if root.selecting: Rectangle {
+        x: root.rx; y: root.ry;
+        width: root.rw; height: root.rh;
+        border-width: 1px;
+        border-color: #ffffff;
+        background: transparent;
+    }
+
+    if root.selecting: Rectangle {
+        x: root.rx;
+        y: root.ry > 28px ? root.ry - 26px : root.ry + 4px;
+        width: size-text.preferred-width + 12px;
+        height: 20px;
+        border-radius: 4px;
+        background: #000000aa;
+        size-text := Text {
+            text: Math.round(root.rw / 1px * root.dpr) + " × " + Math.round(root.rh / 1px * root.dpr);
+            color: white;
+            font-size: 11px;
+        }
+    }
+
+    if !root.selecting: Rectangle {
+        x: (root.width - hint.preferred-width) / 2 - 16px;
+        y: 40px;
+        width: hint.preferred-width + 32px;
+        height: 36px;
+        border-radius: 18px;
+        background: #000000aa;
+        hint := Text {
+            text: "拖动截取并钉住屏幕区域 · Esc / 右键取消";
+            color: white;
+            font-size: 13px;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: crosshair;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.selecting = true;
+                root.ax = self.mouse-x;
+                root.ay = self.mouse-y;
+                root.cx = self.mouse-x;
+                root.cy = self.mouse-y;
+            }
+            if (ev.kind == PointerEventKind.move && root.selecting) {
+                root.cx = self.mouse-x;
+                root.cy = self.mouse-y;
+            }
+            if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.selecting) {
+                if (root.rw > 4px && root.rh > 4px) {
+                    root.done(root.rx, root.ry, root.rw, root.rh);
+                } else {
+                    root.selecting = false;
+                }
+            }
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.cancel();
+            }
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
 // ---------- 吸色器遮罩 ----------
 
 export component PickerOverlay inherits Window {
@@ -791,6 +1088,210 @@ export component OcrResultWindow inherits Window {
                 text: "复制全部";
                 primary: true;
                 clicked => { root.copy-clicked(); }
+            }
+        }
+    }
+}
+
+// ---------- 快捷键面板 ----------
+
+export component ShortcutGuideWindow inherits Window {
+    title: "RCopy 快捷键";
+    preferred-width: 560px;
+    preferred-height: 560px;
+    background: Palette.background;
+    forward-focus: fs;
+
+    in property <[ShortcutItemUI]> items;
+    callback dismiss();
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: "快捷键";
+                    font-size: 24px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "关闭";
+                    clicked => { root.dismiss(); }
+                }
+            }
+
+            ListView {
+                vertical-stretch: 1;
+                for item[idx] in root.items: Rectangle {
+                    height: 64px;
+                    border-radius: 6px;
+                    background: Math.mod(idx, 2) == 0 ? Palette.alternate-background.with-alpha(0.45) : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: item.name;
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: item.enabled ? Palette.foreground : Palette.foreground.with-alpha(0.45);
+                            }
+                            Text {
+                                text: item.desc;
+                                font-size: 11px;
+                                color: Palette.foreground.with-alpha(item.enabled ? 0.58 : 0.35);
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            min-width: 156px;
+                            height: 30px;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            background: item.enabled ? Palette.control-background : Palette.alternate-background.with-alpha(0.3);
+                            Text {
+                                text: item.keys;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: item.enabled ? Palette.foreground : Palette.foreground.with-alpha(0.45);
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- 鼠标定位标记 ----------
+
+export component MouseMarkerOverlay inherits Window {
+    title: "RCopyMouseMarker";
+    no-frame: true;
+    always-on-top: true;
+    width: 180px;
+    height: 180px;
+    background: transparent;
+
+    in property <string> label: "";
+    in property <color> accent: #0078d4;
+
+    Rectangle {
+        x: 18px;
+        y: 18px;
+        width: 144px;
+        height: 144px;
+        border-radius: 72px;
+        border-width: 4px;
+        border-color: root.accent;
+        background: root.accent.with-alpha(0.12);
+    }
+
+    Rectangle {
+        x: 76px;
+        y: 76px;
+        width: 28px;
+        height: 28px;
+        border-radius: 14px;
+        background: root.accent;
+        border-width: 2px;
+        border-color: white;
+    }
+
+    if root.label != "": Rectangle {
+        x: (root.width - label-text.preferred-width) / 2 - 10px;
+        y: 132px;
+        width: label-text.preferred-width + 20px;
+        height: 24px;
+        border-radius: 12px;
+        background: #000000aa;
+        label-text := Text {
+            text: root.label;
+            color: white;
+            font-size: 12px;
+        }
+    }
+}
+
+// ---------- 静态截图窗口 ----------
+
+export component CropLockWindow inherits Window {
+    title: "RCopy 静态截图";
+    always-on-top: true;
+    preferred-width: 560px;
+    preferred-height: 420px;
+    min-width: 260px;
+    min-height: 180px;
+    background: Palette.background;
+
+    in property <image> shot;
+    in property <string> size-text;
+    callback copy-clicked();
+    callback close-clicked();
+
+    VerticalLayout {
+        spacing: 0;
+
+        Rectangle {
+            height: 42px;
+            background: Palette.control-background;
+            border-width: 1px;
+            border-color: Palette.border;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                spacing: 8px;
+                Text {
+                    text: root.size-text;
+                    font-size: 12px;
+                    color: Palette.foreground.with-alpha(0.65);
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "复制";
+                    clicked => { root.copy-clicked(); }
+                }
+                Button {
+                    text: "关闭";
+                    clicked => { root.close-clicked(); }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: #111111;
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.shot;
+                image-fit: contain;
             }
         }
     }

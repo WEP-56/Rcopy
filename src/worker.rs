@@ -16,7 +16,8 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_OEM_2, VK_RWIN,
+    VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -29,10 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos,
     SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, GWL_EXSTYLE,
     HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SYSKEYDOWN, WNDCLASSW,
-    WS_EX_TOPMOST, WS_OVERLAPPED,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, SWP_NOMOVE, SWP_NOSIZE,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOPMOST,
+    WS_OVERLAPPED,
 };
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 
@@ -43,15 +45,24 @@ pub const WM_APP_CLIPKEY: u32 = WM_APP + 2;
 pub const WM_APP_REREG: u32 = WM_APP + 3;
 pub const WM_APP_AWAKE: u32 = WM_APP + 4;
 pub const WM_APP_QUIT: u32 = WM_APP + 5;
+pub const WM_APP_MOUSE_MARK: u32 = WM_APP + 6;
 
 const HK_OCR: i32 = 2;
 const HK_PICKER: i32 = 3;
 const HK_TOPMOST: i32 = 4;
+const HK_RULER: i32 = 5;
+const HK_SHORTCUT_GUIDE: i32 = 6;
+const HK_FIND_MOUSE: i32 = 7;
+const HK_CROP_LOCK: i32 = 8;
 
 const MENU_CLIP: u32 = 1;
 const MENU_SETTINGS: u32 = 2;
 const MENU_AWAKE: u32 = 3;
-const MENU_QUIT: u32 = 4;
+const MENU_RULER: u32 = 4;
+const MENU_GUIDE: u32 = 5;
+const MENU_FIND_MOUSE: u32 = 6;
+const MENU_CROP_LOCK: u32 = 7;
+const MENU_QUIT: u32 = 8;
 
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 由本程序自己写入剪贴板时 +1，监听回调据此忽略自触发事件
@@ -63,14 +74,24 @@ static TASKBAR_CREATED: AtomicI32 = AtomicI32::new(0);
 static HOOK_OCR: AtomicBool = AtomicBool::new(false);
 static HOOK_PICKER: AtomicBool = AtomicBool::new(false);
 static HOOK_TOPMOST: AtomicBool = AtomicBool::new(false);
+static HOOK_RULER: AtomicBool = AtomicBool::new(false);
+static HOOK_SHORTCUT_GUIDE: AtomicBool = AtomicBool::new(false);
+static HOOK_FIND_MOUSE: AtomicBool = AtomicBool::new(false);
+static HOOK_CROP_LOCK: AtomicBool = AtomicBool::new(false);
+static MOUSE_CLICK_HIGHLIGHT: AtomicBool = AtomicBool::new(false);
 /// 键盘钩子去抖：按住不放产生的重复按键只触发一次动作（下标 = 动作序号）
-static LAST_FIRE_TICK: [AtomicU32; 4] = [
+static LAST_FIRE_TICK: [AtomicU32; 8] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
 static CLIP_GUARD_UNTIL: AtomicU32 = AtomicU32::new(0);
+static LAST_MOUSE_MARK_TICK: AtomicU32 = AtomicU32::new(0);
 
 fn tick() -> u32 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
@@ -150,6 +171,7 @@ fn worker_main() {
 
         let _ = AddClipboardFormatListener(hwnd);
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook), None, 0).ok();
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0).ok();
         add_tray(hwnd);
         apply_hotkeys(hwnd);
 
@@ -160,6 +182,9 @@ fn worker_main() {
         }
 
         if let Some(h) = hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some(h) = mouse_hook {
             let _ = UnhookWindowsHookEx(h);
         }
     }
@@ -173,9 +198,22 @@ fn apply_hotkeys(hwnd: HWND) {
     HOOK_OCR.store(false, Ordering::SeqCst);
     HOOK_PICKER.store(false, Ordering::SeqCst);
     HOOK_TOPMOST.store(false, Ordering::SeqCst);
+    HOOK_RULER.store(false, Ordering::SeqCst);
+    HOOK_SHORTCUT_GUIDE.store(false, Ordering::SeqCst);
+    HOOK_FIND_MOUSE.store(false, Ordering::SeqCst);
+    HOOK_CROP_LOCK.store(false, Ordering::SeqCst);
+    MOUSE_CLICK_HIGHLIGHT.store(cfg.mouse_click_highlight, Ordering::SeqCst);
 
     unsafe {
-        for id in [HK_OCR, HK_PICKER, HK_TOPMOST] {
+        for id in [
+            HK_OCR,
+            HK_PICKER,
+            HK_TOPMOST,
+            HK_RULER,
+            HK_SHORTCUT_GUIDE,
+            HK_FIND_MOUSE,
+            HK_CROP_LOCK,
+        ] {
             let _ = UnregisterHotKey(Some(hwnd), id);
         }
         let reg = |id: i32, mods: HOT_KEY_MODIFIERS, vk: u32, fallback: &AtomicBool| {
@@ -191,6 +229,18 @@ fn apply_hotkeys(hwnd: HWND) {
         }
         if cfg.topmost_enabled {
             reg(HK_TOPMOST, MOD_WIN | MOD_CONTROL, 'T' as u32, &HOOK_TOPMOST);
+        }
+        if cfg.ruler_enabled {
+            reg(HK_RULER, MOD_WIN | MOD_CONTROL | MOD_SHIFT, 'M' as u32, &HOOK_RULER);
+        }
+        if cfg.shortcut_guide_enabled {
+            reg(HK_SHORTCUT_GUIDE, MOD_WIN | MOD_SHIFT, VK_OEM_2.0 as u32, &HOOK_SHORTCUT_GUIDE);
+        }
+        if cfg.mouse_find_enabled {
+            reg(HK_FIND_MOUSE, MOD_WIN | MOD_SHIFT, 'F' as u32, &HOOK_FIND_MOUSE);
+        }
+        if cfg.crop_lock_enabled {
+            reg(HK_CROP_LOCK, MOD_WIN | MOD_CONTROL | MOD_SHIFT, 'S' as u32, &HOOK_CROP_LOCK);
         }
         post_event(AppEvent::HotkeyWarning(String::new()));
     }
@@ -237,6 +287,22 @@ unsafe extern "system" fn kbd_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     && HOOK_TOPMOST.load(Ordering::SeqCst)
                 {
                     debounced(3).then_some((WM_HOTKEY, HK_TOPMOST as usize))
+                } else if vk == 'M' as u32 && ctrl && shift && !alt
+                    && HOOK_RULER.load(Ordering::SeqCst)
+                {
+                    debounced(4).then_some((WM_HOTKEY, HK_RULER as usize))
+                } else if vk == VK_OEM_2.0 as u32 && shift && !ctrl && !alt
+                    && HOOK_SHORTCUT_GUIDE.load(Ordering::SeqCst)
+                {
+                    debounced(5).then_some((WM_HOTKEY, HK_SHORTCUT_GUIDE as usize))
+                } else if vk == 'F' as u32 && shift && !ctrl && !alt
+                    && HOOK_FIND_MOUSE.load(Ordering::SeqCst)
+                {
+                    debounced(6).then_some((WM_HOTKEY, HK_FIND_MOUSE as usize))
+                } else if vk == 'S' as u32 && ctrl && shift && !alt
+                    && HOOK_CROP_LOCK.load(Ordering::SeqCst)
+                {
+                    debounced(7).then_some((WM_HOTKEY, HK_CROP_LOCK as usize))
                 } else {
                     None
                 };
@@ -256,10 +322,39 @@ unsafe extern "system" fn kbd_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     || (vk == 'C' as u32 && shift && !ctrl && !alt
                         && HOOK_PICKER.load(Ordering::SeqCst))
                     || (vk == 'T' as u32 && ctrl && !shift && !alt
-                        && HOOK_TOPMOST.load(Ordering::SeqCst));
+                        && HOOK_TOPMOST.load(Ordering::SeqCst))
+                    || (vk == 'M' as u32 && ctrl && shift && !alt
+                        && HOOK_RULER.load(Ordering::SeqCst))
+                    || (vk == VK_OEM_2.0 as u32 && shift && !ctrl && !alt
+                        && HOOK_SHORTCUT_GUIDE.load(Ordering::SeqCst))
+                    || (vk == 'F' as u32 && shift && !ctrl && !alt
+                        && HOOK_FIND_MOUSE.load(Ordering::SeqCst))
+                    || (vk == 'S' as u32 && ctrl && shift && !alt
+                        && HOOK_CROP_LOCK.load(Ordering::SeqCst));
                 if ours {
                     return LRESULT(1);
                 }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && MOUSE_CLICK_HIGHLIGHT.load(Ordering::SeqCst) {
+        let msg = wparam.0 as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            let now = tick();
+            let last = LAST_MOUSE_MARK_TICK.load(Ordering::SeqCst);
+            if now.wrapping_sub(last) > 80 {
+                LAST_MOUSE_MARK_TICK.store(now, Ordering::SeqCst);
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let _ = PostMessageW(
+                    Some(msg_hwnd()),
+                    WM_APP_MOUSE_MARK,
+                    WPARAM(ms.pt.x as isize as usize),
+                    LPARAM(ms.pt.y as isize),
+                );
             }
         }
     }
@@ -278,6 +373,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 HK_OCR => post_event(AppEvent::OcrCapture),
                 HK_PICKER => post_event(AppEvent::PickerCapture),
                 HK_TOPMOST => toggle_topmost(hwnd),
+                HK_RULER => post_event(AppEvent::RulerCapture),
+                HK_SHORTCUT_GUIDE => post_event(AppEvent::ShortcutGuide),
+                HK_FIND_MOUSE => post_event(AppEvent::FindMouse),
+                HK_CROP_LOCK => post_event(AppEvent::CropLockCapture),
                 _ => {}
             }
             LRESULT(0)
@@ -323,6 +422,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 SetThreadExecutionState(ES_CONTINUOUS);
             }
             post_event(AppEvent::AwakeChanged(on));
+            LRESULT(0)
+        }
+        WM_APP_MOUSE_MARK => {
+            post_event(AppEvent::MouseMark {
+                x: wparam.0 as isize as i32,
+                y: lparam.0 as i32,
+            });
             LRESULT(0)
         }
         WM_APP_QUIT => {
@@ -415,7 +521,7 @@ fn add_tray(hwnd: HWND) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = make_icon();
-        copy_to_u16("RCopy — Win+V 剪贴板 · Win+Shift+T OCR · Win+Shift+C 吸色", &mut nid.szTip);
+        copy_to_u16("RCopy — Win+V 剪贴板 · Win+Shift+/ 快捷键", &mut nid.szTip);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
 }
@@ -450,6 +556,11 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_CLIP as usize, w!("剪贴板历史\tWin+V"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, w!("设置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_GUIDE as usize, w!("快捷键面板\tWin+Shift+/"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_RULER as usize, w!("屏幕尺\tWin+Ctrl+Shift+M"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_CROP_LOCK as usize, w!("静态截图窗口\tWin+Ctrl+Shift+S"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_FIND_MOUSE as usize, w!("查找鼠标\tWin+Shift+F"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let awake_flags = if AWAKE.load(Ordering::SeqCst) {
             MF_STRING | MF_CHECKED
         } else {
@@ -469,6 +580,10 @@ fn show_tray_menu(hwnd: HWND) {
         match cmd.0 as u32 {
             MENU_CLIP => post_event(AppEvent::ClipPopup { prev_fg: 0 }),
             MENU_SETTINGS => post_event(AppEvent::OpenSettings),
+            MENU_GUIDE => post_event(AppEvent::ShortcutGuide),
+            MENU_RULER => post_event(AppEvent::RulerCapture),
+            MENU_CROP_LOCK => post_event(AppEvent::CropLockCapture),
+            MENU_FIND_MOUSE => post_event(AppEvent::FindMouse),
             MENU_AWAKE => {
                 let on = !AWAKE.load(Ordering::SeqCst);
                 let _ = PostMessageW(Some(hwnd), WM_APP_AWAKE, WPARAM(on as usize), LPARAM(0));

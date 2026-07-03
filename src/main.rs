@@ -54,6 +54,11 @@ pub enum AppEvent {
     ClipboardChanged,
     OcrCapture,
     PickerCapture,
+    RulerCapture,
+    ShortcutGuide,
+    FindMouse,
+    MouseMark { x: i32, y: i32 },
+    CropLockCapture,
     OcrDone(Result<String, String>),
     OpenSettings,
     AwakeChanged(bool),
@@ -86,8 +91,14 @@ struct App {
     popup: RefCell<Option<ClipboardPopup>>,
     ocr_overlay: RefCell<Option<OcrOverlay>>,
     picker: RefCell<Option<PickerOverlay>>,
+    ruler: RefCell<Option<RulerOverlay>>,
+    crop_overlay: RefCell<Option<CropLockOverlay>>,
     ocr_result: RefCell<Option<OcrResultWindow>>,
-    /// 当前冻结帧（OCR 选区 / 吸色器共用）
+    shortcut_guide: RefCell<Option<ShortcutGuideWindow>>,
+    mouse_marker: RefCell<Option<MouseMarkerOverlay>>,
+    crop_lock: RefCell<Option<CropLockWindow>>,
+    crop_lock_image: RefCell<Option<(Vec<u8>, u32, u32, Vec<u8>)>>,
+    /// 当前冻结帧（OCR / 吸色器 / 屏幕尺 / 静态截图共用）
     shot: RefCell<Option<Shot>>,
     /// 弹出剪贴板前的前台窗口，自动粘贴目标
     prev_fg: Cell<isize>,
@@ -99,6 +110,7 @@ struct App {
     /// 吸色器当前颜色与上次采样点
     picked_color: Cell<(u8, u8, u8)>,
     last_sample: Cell<(i32, i32)>,
+    mouse_marker_token: Cell<u32>,
     /// 设置窗口未打开时暂存的状态
     hotkey_warning: RefCell<String>,
     awake: Cell<bool>,
@@ -119,7 +131,13 @@ fn main() -> Result<(), slint::PlatformError> {
         popup: RefCell::new(None),
         ocr_overlay: RefCell::new(None),
         picker: RefCell::new(None),
+        ruler: RefCell::new(None),
+        crop_overlay: RefCell::new(None),
         ocr_result: RefCell::new(None),
+        shortcut_guide: RefCell::new(None),
+        mouse_marker: RefCell::new(None),
+        crop_lock: RefCell::new(None),
+        crop_lock_image: RefCell::new(None),
         shot: RefCell::new(None),
         prev_fg: Cell::new(0),
         filter: RefCell::new(String::new()),
@@ -127,6 +145,7 @@ fn main() -> Result<(), slint::PlatformError> {
         popup_watch_active: Cell::new(false),
         picked_color: Cell::new((0, 0, 0)),
         last_sample: Cell::new((-1, -1)),
+        mouse_marker_token: Cell::new(0),
         hotkey_warning: RefCell::new(String::new()),
         awake: Cell::new(false),
     });
@@ -189,6 +208,11 @@ impl App {
                 }
                 AppEvent::OcrCapture => self.start_ocr(),
                 AppEvent::PickerCapture => self.start_picker(),
+                AppEvent::RulerCapture => self.start_ruler(),
+                AppEvent::ShortcutGuide => self.show_shortcut_guide(),
+                AppEvent::FindMouse => self.find_mouse(),
+                AppEvent::MouseMark { x, y } => self.show_mouse_marker(x, y, ""),
+                AppEvent::CropLockCapture => self.start_crop_lock(),
                 AppEvent::OcrDone(res) => self.show_ocr_result(res),
                 AppEvent::OpenSettings => self.show_settings(),
                 AppEvent::AwakeChanged(on) => {
@@ -226,6 +250,11 @@ impl App {
         s.set_picker_enabled(cfg.picker_enabled);
         s.set_picker_format(cfg.picker_format as i32);
         s.set_topmost_enabled(cfg.topmost_enabled);
+        s.set_ruler_enabled(cfg.ruler_enabled);
+        s.set_shortcut_guide_enabled(cfg.shortcut_guide_enabled);
+        s.set_mouse_find_enabled(cfg.mouse_find_enabled);
+        s.set_mouse_click_highlight(cfg.mouse_click_highlight);
+        s.set_crop_lock_enabled(cfg.crop_lock_enabled);
         s.set_autostart(cfg.autostart);
         s.set_ocr_langs(ocr::available_languages().into());
         s.set_awake_active(self.awake.get());
@@ -245,6 +274,11 @@ impl App {
                 c.picker_enabled = s.get_picker_enabled();
                 c.picker_format = s.get_picker_format() as u8;
                 c.topmost_enabled = s.get_topmost_enabled();
+                c.ruler_enabled = s.get_ruler_enabled();
+                c.shortcut_guide_enabled = s.get_shortcut_guide_enabled();
+                c.mouse_find_enabled = s.get_mouse_find_enabled();
+                c.mouse_click_highlight = s.get_mouse_click_highlight();
+                c.crop_lock_enabled = s.get_crop_lock_enabled();
                 c.autostart = autostart;
             });
             drop(slot);
@@ -261,6 +295,18 @@ impl App {
         s.on_toggle_awake(move |on| {
             worker::post_to_worker(worker::WM_APP_AWAKE, on as usize);
         });
+
+        let app = self.clone();
+        s.on_open_shortcut_guide(move || app.show_shortcut_guide());
+
+        let app = self.clone();
+        s.on_start_ruler(move || app.start_ruler());
+
+        let app = self.clone();
+        s.on_find_mouse(move || app.find_mouse());
+
+        let app = self.clone();
+        s.on_start_crop_lock(move || app.start_crop_lock());
 
         let app = self.clone();
         s.window().on_close_requested(move || {
@@ -755,6 +801,352 @@ impl App {
         picker.set_loupe(Image::from_rgba8(buf));
     }
 
+    // ---------- 屏幕尺 ----------
+
+    fn ensure_ruler(self: &Rc<Self>) -> RulerOverlay {
+        if let Some(r) = self.ruler.borrow().as_ref() {
+            return r.clone_strong();
+        }
+        let r = RulerOverlay::new().expect("create ruler overlay");
+
+        let app = self.clone();
+        r.on_done(move |_x, _y, w, h| {
+            let dpr = app
+                .ruler
+                .borrow()
+                .as_ref()
+                .map(|r| r.window().scale_factor())
+                .unwrap_or(1.0)
+                .max(0.5);
+            app.close_ruler();
+            app.shot.borrow_mut().take();
+            let pw = (w * dpr).round().max(1.0) as i32;
+            let ph = (h * dpr).round().max(1.0) as i32;
+            let text = format!("{} × {} px", pw, ph);
+            worker::SUPPRESS_CLIPBOARD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.clone()));
+            worker::balloon(&format!("已复制测量结果 {}", text));
+        });
+
+        let app = self.clone();
+        r.on_cancel(move || {
+            app.close_ruler();
+            app.shot.borrow_mut().take();
+        });
+
+        *self.ruler.borrow_mut() = Some(r.clone_strong());
+        r
+    }
+
+    fn close_ruler(self: &Rc<Self>) {
+        if let Some(r) = self.ruler.borrow().as_ref() {
+            let _ = r.hide();
+        }
+        let app = self.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+            app.ruler.borrow_mut().take();
+            trim_working_set();
+        });
+    }
+
+    fn start_ruler(self: &Rc<Self>) {
+        if !config::get().ruler_enabled {
+            worker::balloon("屏幕尺已禁用");
+            return;
+        }
+        if self.overlay_busy() {
+            return;
+        }
+        let Some(shot) = capture::capture_monitor_at_cursor() else {
+            worker::balloon("屏幕捕获失败");
+            return;
+        };
+        let r = self.ensure_ruler();
+        let rgba = shot.to_rgba();
+        let buf =
+            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, shot.w as u32, shot.h as u32);
+        r.set_shot(Image::from_rgba8(buf));
+        r.set_measuring(false);
+        r.window()
+            .set_position(slint::PhysicalPosition::new(shot.origin_x, shot.origin_y));
+        r.window()
+            .set_size(slint::PhysicalSize::new(shot.w as u32, shot.h as u32));
+        *self.shot.borrow_mut() = Some(shot);
+        let _ = r.show();
+        r.set_dpr(r.window().scale_factor().max(0.5));
+        if let Some(hwnd) = input::find_window_by_title("RCopyRulerOverlay") {
+            input::force_foreground(hwnd);
+        }
+    }
+
+    // ---------- 静态截图窗口 ----------
+
+    fn ensure_crop_overlay(self: &Rc<Self>) -> CropLockOverlay {
+        if let Some(c) = self.crop_overlay.borrow().as_ref() {
+            return c.clone_strong();
+        }
+        let c = CropLockOverlay::new().expect("create crop lock overlay");
+
+        let app = self.clone();
+        c.on_done(move |x, y, w, h| {
+            let dpr = app
+                .crop_overlay
+                .borrow()
+                .as_ref()
+                .map(|c| c.window().scale_factor())
+                .unwrap_or(1.0)
+                .max(0.5);
+            app.close_crop_overlay();
+            let shot = app.shot.borrow_mut().take();
+            if let Some(shot) = shot {
+                let (bgra, cw, ch) = shot.crop(
+                    (x * dpr) as i32,
+                    (y * dpr) as i32,
+                    (w * dpr).ceil() as i32,
+                    (h * dpr).ceil() as i32,
+                );
+                if cw <= 0 || ch <= 0 {
+                    return;
+                }
+                let rgba = capture::bgra_to_rgba(&bgra);
+                let Some(png) = history::encode_png(&rgba, cw as u32, ch as u32) else {
+                    worker::balloon("截图编码失败");
+                    return;
+                };
+                app.show_crop_lock(rgba, cw as u32, ch as u32, png);
+            }
+        });
+
+        let app = self.clone();
+        c.on_cancel(move || {
+            app.close_crop_overlay();
+            app.shot.borrow_mut().take();
+        });
+
+        *self.crop_overlay.borrow_mut() = Some(c.clone_strong());
+        c
+    }
+
+    fn close_crop_overlay(self: &Rc<Self>) {
+        if let Some(c) = self.crop_overlay.borrow().as_ref() {
+            let _ = c.hide();
+        }
+        let app = self.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+            app.crop_overlay.borrow_mut().take();
+            trim_working_set();
+        });
+    }
+
+    fn start_crop_lock(self: &Rc<Self>) {
+        if !config::get().crop_lock_enabled {
+            worker::balloon("静态截图窗口已禁用");
+            return;
+        }
+        if self.overlay_busy() {
+            return;
+        }
+        let Some(shot) = capture::capture_monitor_at_cursor() else {
+            worker::balloon("屏幕捕获失败");
+            return;
+        };
+        let c = self.ensure_crop_overlay();
+        let rgba = shot.to_rgba();
+        let buf =
+            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, shot.w as u32, shot.h as u32);
+        c.set_shot(Image::from_rgba8(buf));
+        c.set_selecting(false);
+        c.window()
+            .set_position(slint::PhysicalPosition::new(shot.origin_x, shot.origin_y));
+        c.window()
+            .set_size(slint::PhysicalSize::new(shot.w as u32, shot.h as u32));
+        *self.shot.borrow_mut() = Some(shot);
+        let _ = c.show();
+        c.set_dpr(c.window().scale_factor().max(0.5));
+        if let Some(hwnd) = input::find_window_by_title("RCopyCropLockOverlay") {
+            input::force_foreground(hwnd);
+        }
+    }
+
+    fn ensure_crop_lock(self: &Rc<Self>) -> CropLockWindow {
+        let existing = self.crop_lock.borrow().as_ref().map(|c| c.clone_strong());
+        if let Some(c) = existing {
+            return c;
+        }
+
+        let c = CropLockWindow::new().expect("create crop lock window");
+        let app = self.clone();
+        c.on_copy_clicked(move || app.copy_crop_lock());
+
+        let app = self.clone();
+        c.on_close_clicked(move || app.close_crop_lock());
+
+        let app = self.clone();
+        c.window().on_close_requested(move || {
+            let app2 = app.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+                app2.crop_lock.borrow_mut().take();
+                app2.crop_lock_image.borrow_mut().take();
+                trim_working_set();
+            });
+            slint::CloseRequestResponse::HideWindow
+        });
+
+        *self.crop_lock.borrow_mut() = Some(c.clone_strong());
+        c
+    }
+
+    fn show_crop_lock(self: &Rc<Self>, rgba: Vec<u8>, w: u32, h: u32, png: Vec<u8>) {
+        let c = self.ensure_crop_lock();
+        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+        c.set_shot(Image::from_rgba8(buf));
+        c.set_size_text(format!("{} × {} px", w, h).into());
+        *self.crop_lock_image.borrow_mut() = Some((rgba, w, h, png));
+
+        let max_w = 900.0f32;
+        let max_h = 680.0f32;
+        let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+        let ww = (w as f32 * scale).round().max(260.0) as u32;
+        let wh = (h as f32 * scale + 42.0).round().max(180.0) as u32;
+        c.window().set_size(slint::PhysicalSize::new(ww, wh));
+
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (x0, y0, x1, y1) = work_area_at(pt);
+        let x = x0 + ((x1 - x0 - ww as i32) / 2).max(0);
+        let y = y0 + ((y1 - y0 - wh as i32) / 2).max(0);
+        c.window().set_position(slint::PhysicalPosition::new(x, y));
+
+        let _ = c.show();
+        if let Some(hwnd) = input::find_window_by_title("RCopy 静态截图") {
+            input::force_foreground(hwnd);
+        }
+    }
+
+    fn copy_crop_lock(&self) {
+        let data = self.crop_lock_image.borrow().clone();
+        let Some((rgba, w, h, png)) = data else { return };
+        worker::SUPPRESS_CLIPBOARD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if clipboard::set_image_rgba(&rgba, w, h, &png).is_ok() {
+            worker::balloon("已复制静态截图");
+        } else {
+            worker::balloon("复制静态截图失败");
+        }
+    }
+
+    fn close_crop_lock(self: &Rc<Self>) {
+        if let Some(c) = self.crop_lock.borrow().as_ref() {
+            let _ = c.hide();
+        }
+        let app = self.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+            app.crop_lock.borrow_mut().take();
+            app.crop_lock_image.borrow_mut().take();
+            trim_working_set();
+        });
+    }
+
+    // ---------- 快捷键面板 ----------
+
+    fn ensure_shortcut_guide(self: &Rc<Self>) -> ShortcutGuideWindow {
+        let existing = self.shortcut_guide.borrow().as_ref().map(|s| s.clone_strong());
+        if let Some(s) = existing {
+            return s;
+        }
+
+        let s = ShortcutGuideWindow::new().expect("create shortcut guide");
+        let app = self.clone();
+        s.on_dismiss(move || app.close_shortcut_guide());
+
+        let app = self.clone();
+        s.window().on_close_requested(move || {
+            let app2 = app.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+                app2.shortcut_guide.borrow_mut().take();
+                trim_working_set();
+            });
+            slint::CloseRequestResponse::HideWindow
+        });
+
+        *self.shortcut_guide.borrow_mut() = Some(s.clone_strong());
+        s
+    }
+
+    fn show_shortcut_guide(self: &Rc<Self>) {
+        if !config::get().shortcut_guide_enabled {
+            worker::balloon("快捷键面板已禁用");
+            return;
+        }
+        let s = self.ensure_shortcut_guide();
+        s.set_items(ModelRc::new(VecModel::from(shortcut_items())));
+        let _ = s.show();
+        if let Some(hwnd) = input::find_window_by_title("RCopy 快捷键") {
+            input::force_foreground(hwnd);
+        }
+    }
+
+    fn close_shortcut_guide(self: &Rc<Self>) {
+        if let Some(s) = self.shortcut_guide.borrow().as_ref() {
+            let _ = s.hide();
+        }
+        let app = self.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+            app.shortcut_guide.borrow_mut().take();
+            trim_working_set();
+        });
+    }
+
+    // ---------- 鼠标辅助 ----------
+
+    fn ensure_mouse_marker(self: &Rc<Self>) -> MouseMarkerOverlay {
+        let existing = self.mouse_marker.borrow().as_ref().map(|m| m.clone_strong());
+        if let Some(m) = existing {
+            return m;
+        }
+        let m = MouseMarkerOverlay::new().expect("create mouse marker");
+        *self.mouse_marker.borrow_mut() = Some(m.clone_strong());
+        m
+    }
+
+    fn find_mouse(self: &Rc<Self>) {
+        if !config::get().mouse_find_enabled {
+            worker::balloon("查找鼠标已禁用");
+            return;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        self.show_mouse_marker(pt.x, pt.y, "鼠标位置");
+    }
+
+    fn show_mouse_marker(self: &Rc<Self>, x: i32, y: i32, label: &str) {
+        let m = self.ensure_mouse_marker();
+        m.set_label(label.into());
+        m.set_accent(slint::Color::from_rgb_u8(0, 120, 212));
+        m.window().set_position(slint::PhysicalPosition::new(x - 90, y - 90));
+        let _ = m.show();
+        if let Some(hwnd) = input::find_window_by_title("RCopyMouseMarker") {
+            input::make_overlay_passthrough(hwnd);
+        }
+
+        let token = self.mouse_marker_token.get().wrapping_add(1);
+        self.mouse_marker_token.set(token);
+        let app = self.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(650), move || {
+            if app.mouse_marker_token.get() != token {
+                return;
+            }
+            if let Some(m) = app.mouse_marker.borrow().as_ref() {
+                let _ = m.hide();
+            }
+            app.mouse_marker.borrow_mut().take();
+            trim_working_set();
+        });
+    }
+
     // ---------- 公共 ----------
 
     fn overlay_busy(&self) -> bool {
@@ -770,8 +1162,92 @@ impl App {
             .as_ref()
             .map(|p| p.window().is_visible())
             .unwrap_or(false);
-        ocr_visible || picker_visible
+        let ruler_visible = self
+            .ruler
+            .borrow()
+            .as_ref()
+            .map(|r| r.window().is_visible())
+            .unwrap_or(false);
+        let crop_visible = self
+            .crop_overlay
+            .borrow()
+            .as_ref()
+            .map(|c| c.window().is_visible())
+            .unwrap_or(false);
+        ocr_visible || picker_visible || ruler_visible || crop_visible
     }
+}
+
+fn shortcut_items() -> Vec<ShortcutItemUI> {
+    let cfg = config::get();
+    vec![
+        ShortcutItemUI {
+            name: "剪贴板历史".into(),
+            keys: "Win + V".into(),
+            desc: "打开增强剪贴板历史".into(),
+            enabled: cfg.clip_enabled,
+        },
+        ShortcutItemUI {
+            name: "截图 OCR".into(),
+            keys: "Win + Shift + T".into(),
+            desc: "框选屏幕区域并识别文字".into(),
+            enabled: cfg.ocr_enabled,
+        },
+        ShortcutItemUI {
+            name: "吸色器".into(),
+            keys: "Win + Shift + C".into(),
+            desc: "拾取屏幕像素颜色".into(),
+            enabled: cfg.picker_enabled,
+        },
+        ShortcutItemUI {
+            name: "窗口置顶".into(),
+            keys: "Win + Ctrl + T".into(),
+            desc: "切换当前窗口置顶状态".into(),
+            enabled: cfg.topmost_enabled,
+        },
+        ShortcutItemUI {
+            name: "屏幕尺".into(),
+            keys: "Win + Ctrl + Shift + M".into(),
+            desc: "框选并复制像素尺寸".into(),
+            enabled: cfg.ruler_enabled,
+        },
+        ShortcutItemUI {
+            name: "快捷键面板".into(),
+            keys: "Win + Shift + /".into(),
+            desc: "查看 RCopy 快捷键".into(),
+            enabled: cfg.shortcut_guide_enabled,
+        },
+        ShortcutItemUI {
+            name: "查找鼠标".into(),
+            keys: "Win + Shift + F".into(),
+            desc: "在当前鼠标位置显示定位环".into(),
+            enabled: cfg.mouse_find_enabled,
+        },
+        ShortcutItemUI {
+            name: "鼠标点击高亮".into(),
+            keys: "鼠标点击".into(),
+            desc: "点击时显示短暂圆环".into(),
+            enabled: cfg.mouse_click_highlight,
+        },
+        ShortcutItemUI {
+            name: "静态截图窗口".into(),
+            keys: "Win + Ctrl + Shift + S".into(),
+            desc: "截取区域并置顶显示".into(),
+            enabled: cfg.crop_lock_enabled,
+        },
+        ShortcutItemUI {
+            name: "设置".into(),
+            keys: "托盘双击".into(),
+            desc: "打开 RCopy 设置窗口".into(),
+            enabled: true,
+        },
+        ShortcutItemUI {
+            name: "托盘菜单".into(),
+            keys: "托盘右键".into(),
+            desc: "打开常用功能入口".into(),
+            enabled: true,
+        },
+    ]
 }
 
 /// 文本条目预览：最多 3 行 / 150 字符

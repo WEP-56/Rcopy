@@ -19,6 +19,12 @@ pub struct Config {
     pub picker_format: u8, // 0 = HEX, 1 = RGB
     // 窗口置顶
     pub topmost_enabled: bool,
+    // 扩展工具
+    pub ruler_enabled: bool,
+    pub shortcut_guide_enabled: bool,
+    pub mouse_find_enabled: bool,
+    pub mouse_click_highlight: bool,
+    pub crop_lock_enabled: bool,
     // 常规
     pub autostart: bool,
 }
@@ -34,6 +40,11 @@ impl Default for Config {
             picker_enabled: true,
             picker_format: 0,
             topmost_enabled: true,
+            ruler_enabled: true,
+            shortcut_guide_enabled: true,
+            mouse_find_enabled: true,
+            mouse_click_highlight: false,
+            crop_lock_enabled: true,
             autostart: false,
         }
     }
