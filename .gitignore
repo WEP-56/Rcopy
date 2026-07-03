@@ -1,0 +1,34 @@
+/target/
+
+# Rust / Cargo local artifacts
+**/*.rs.bk
+Cargo.lock.orig
+
+# Local editor and IDE state
+/.vscode/
+/.idea/
+*.swp
+*.swo
+
+# Windows build/debug outputs that may be copied out of target/
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+
+# Local logs and scratch files
+*.log
+*.tmp
+*.temp
+
+# OS metadata
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Ad-hoc screenshots captured while designing/debugging UI
+Screenshot *.png
+屏幕截图 *.png
