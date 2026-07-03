@@ -353,7 +353,7 @@ export component ClipboardPopup inherits Window {
     }
 
     key-handler := FocusScope {
-        key-pressed(event) => {
+        capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.dismiss();
                 return accept;

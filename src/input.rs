@@ -1,9 +1,12 @@
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    GetAsyncKeyState, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
-use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+};
 
 fn key_event(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT {
@@ -56,12 +59,29 @@ pub fn send_dummy_key() {
     send(&[key_event(vk, false), key_event(vk, true)]);
 }
 
-/// 尽力把窗口带到前台。后台进程直接调 SetForegroundWindow 会被系统拒绝，
-/// 先注入一次修饰键释放事件可获得前台权限（经典解法）。
+/// 把窗口强制带到前台并给键盘焦点。
+/// 后台进程直接调 SetForegroundWindow 会被系统拒绝，
+/// 经典解法：临时 AttachThreadInput 到当前前台窗口的线程共享输入状态。
 pub fn force_foreground(hwnd: HWND) {
     unsafe {
         release_modifiers();
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.is_invalid() || fg == hwnd {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid;
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, true);
+        }
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
     }
 }
 
@@ -71,4 +91,8 @@ pub fn find_window_by_title(title: &str) -> Option<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())).ok() }
+}
+
+pub fn is_foreground(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd }
 }

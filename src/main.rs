@@ -15,6 +15,7 @@
 
 mod autostart;
 mod capture;
+mod clipboard;
 mod config;
 mod history;
 mod input;
@@ -94,6 +95,7 @@ struct App {
     filter: RefCell<String>,
     /// 弹窗列表索引 → 历史条目 id
     visible: RefCell<Vec<u64>>,
+    popup_watch_active: Cell<bool>,
     /// 吸色器当前颜色与上次采样点
     picked_color: Cell<(u8, u8, u8)>,
     last_sample: Cell<(i32, i32)>,
@@ -122,6 +124,7 @@ fn main() -> Result<(), slint::PlatformError> {
         prev_fg: Cell::new(0),
         filter: RefCell::new(String::new()),
         visible: RefCell::new(Vec::new()),
+        popup_watch_active: Cell::new(false),
         picked_color: Cell::new((0, 0, 0)),
         last_sample: Cell::new((-1, -1)),
         hotkey_warning: RefCell::new(String::new()),
@@ -371,6 +374,44 @@ impl App {
             input::force_foreground(hwnd);
         }
         p.invoke_reset();
+        let p2 = p.clone_strong();
+        slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+            if let Some(hwnd) = input::find_window_by_title("RCopyClipboardPopup") {
+                input::force_foreground(hwnd);
+            }
+            p2.invoke_reset();
+        });
+        self.start_popup_focus_watch();
+    }
+
+    fn start_popup_focus_watch(self: &Rc<Self>) {
+        if self.popup_watch_active.replace(true) {
+            return;
+        }
+        self.schedule_popup_focus_check();
+    }
+
+    fn schedule_popup_focus_check(self: &Rc<Self>) {
+        let app = self.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(120), move || {
+            let popup = app.popup.borrow().as_ref().map(|p| p.clone_strong());
+            let Some(popup) = popup else {
+                app.popup_watch_active.set(false);
+                return;
+            };
+            if !popup.window().is_visible() {
+                app.popup_watch_active.set(false);
+                return;
+            }
+            if let Some(hwnd) = input::find_window_by_title("RCopyClipboardPopup") {
+                if !input::is_foreground(hwnd) {
+                    app.popup_watch_active.set(false);
+                    app.close_popup();
+                    return;
+                }
+            }
+            app.schedule_popup_focus_check();
+        });
     }
 
     fn rebuild_popup(&self, popup: &ClipboardPopup) {
@@ -449,15 +490,7 @@ impl App {
                 .and_then(|mut cb| cb.set_text(t))
                 .is_ok(),
             Payload::Image(png) => match history::decode_png(&png) {
-                Some((rgba, w, h)) => arboard::Clipboard::new()
-                    .and_then(|mut cb| {
-                        cb.set_image(arboard::ImageData {
-                            width: w as usize,
-                            height: h as usize,
-                            bytes: rgba.into(),
-                        })
-                    })
-                    .is_ok(),
+                Some((rgba, w, h)) => clipboard::set_image_rgba(&rgba, w, h, &png).is_ok(),
                 None => false,
             },
         };
@@ -553,33 +586,7 @@ impl App {
     }
 
     fn show_ocr_result(self: &Rc<Self>, res: Result<String, String>) {
-        let r = {
-            if let Some(r) = self.ocr_result.borrow().as_ref() {
-                r.clone_strong()
-            } else {
-                let r = OcrResultWindow::new().expect("create ocr result window");
-                let app = self.clone();
-                r.on_copy_clicked(move || {
-                    let slot = app.ocr_result.borrow();
-                    let Some(r) = slot.as_ref() else { return };
-                    let text = r.get_result_text().to_string();
-                    worker::SUPPRESS_CLIPBOARD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text));
-                    r.set_status_text("已复制".into());
-                });
-                let app = self.clone();
-                r.window().on_close_requested(move || {
-                    let app2 = app.clone();
-                    slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
-                        app2.ocr_result.borrow_mut().take();
-                        trim_working_set();
-                    });
-                    slint::CloseRequestResponse::HideWindow
-                });
-                *self.ocr_result.borrow_mut() = Some(r.clone_strong());
-                r
-            }
-        };
+        let r = self.ensure_ocr_result();
         match res {
             Ok(text) => {
                 // OCR 结果直接进剪贴板（不抑制监听，顺便留在历史里）
@@ -597,6 +604,37 @@ impl App {
         if let Some(hwnd) = input::find_window_by_title("OCR 识别结果") {
             input::force_foreground(hwnd);
         }
+    }
+
+    fn ensure_ocr_result(self: &Rc<Self>) -> OcrResultWindow {
+        let existing = self.ocr_result.borrow().as_ref().map(|r| r.clone_strong());
+        if let Some(r) = existing {
+            return r;
+        }
+
+        let r = OcrResultWindow::new().expect("create ocr result window");
+        let app = self.clone();
+        r.on_copy_clicked(move || {
+            let r = app.ocr_result.borrow().as_ref().map(|r| r.clone_strong());
+            let Some(r) = r else { return };
+            let text = r.get_result_text().to_string();
+            worker::SUPPRESS_CLIPBOARD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text));
+            r.set_status_text("已复制".into());
+        });
+        let app = self.clone();
+        r.window().on_close_requested(move || {
+            let app2 = app.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+                if let Ok(mut slot) = app2.ocr_result.try_borrow_mut() {
+                    slot.take();
+                    trim_working_set();
+                }
+            });
+            slint::CloseRequestResponse::HideWindow
+        });
+        *self.ocr_result.borrow_mut() = Some(r.clone_strong());
+        r
     }
 
     // ---------- 吸色器 ----------

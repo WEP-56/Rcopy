@@ -3,7 +3,7 @@
 //! 托盘图标，以及"窗口置顶 / 保持唤醒"这类纯 Win32 的模块逻辑。
 //! 新增后台型模块时：在 `apply_hotkeys` 注册热键、在 `wndproc` 分发即可。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -63,6 +63,37 @@ static TASKBAR_CREATED: AtomicI32 = AtomicI32::new(0);
 static HOOK_OCR: AtomicBool = AtomicBool::new(false);
 static HOOK_PICKER: AtomicBool = AtomicBool::new(false);
 static HOOK_TOPMOST: AtomicBool = AtomicBool::new(false);
+/// 键盘钩子去抖：按住不放产生的重复按键只触发一次动作（下标 = 动作序号）
+static LAST_FIRE_TICK: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static CLIP_GUARD_UNTIL: AtomicU32 = AtomicU32::new(0);
+
+fn tick() -> u32 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
+}
+
+fn debounced(action: usize) -> bool {
+    let now = tick();
+    let last = LAST_FIRE_TICK[action].load(Ordering::SeqCst);
+    if now.wrapping_sub(last) < 500 {
+        return false;
+    }
+    LAST_FIRE_TICK[action].store(now, Ordering::SeqCst);
+    true
+}
+
+fn arm_clip_guard() {
+    CLIP_GUARD_UNTIL.store(tick().wrapping_add(900), Ordering::SeqCst);
+}
+
+fn clip_guard_active() -> bool {
+    let until = CLIP_GUARD_UNTIL.load(Ordering::SeqCst);
+    until != 0 && until.wrapping_sub(tick()) < 0x8000_0000
+}
 
 fn msg_hwnd() -> HWND {
     HWND(MSG_HWND.load(Ordering::SeqCst) as *mut _)
@@ -177,30 +208,35 @@ unsafe extern "system" fn kbd_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let injected = kb.flags.0 & LLKHF_INJECTED.0 != 0;
         if is_down && !injected {
             let pressed = |vk: i32| (GetAsyncKeyState(vk) as u16) & 0x8000 != 0;
+            let shift = pressed(VK_SHIFT.0 as i32);
+            let ctrl = pressed(VK_CONTROL.0 as i32);
+            let alt = pressed(VK_MENU.0 as i32);
+            let vk = kb.vkCode;
+
+            if vk == VK_V.0 as u32 && !shift && !ctrl && !alt && clip_guard_active() {
+                return LRESULT(1);
+            }
+
             let win = pressed(VK_LWIN.0 as i32) || pressed(VK_RWIN.0 as i32);
             if win {
-                let shift = pressed(VK_SHIFT.0 as i32);
-                let ctrl = pressed(VK_CONTROL.0 as i32);
-                let alt = pressed(VK_MENU.0 as i32);
-                let vk = kb.vkCode;
-
                 let hit = if vk == VK_V.0 as u32
                     && !shift && !ctrl && !alt
                     && CLIP_TAKEOVER.load(Ordering::SeqCst)
                 {
-                    Some((WM_APP_CLIPKEY, 0usize))
+                    arm_clip_guard();
+                    debounced(0).then_some((WM_APP_CLIPKEY, 0usize))
                 } else if vk == 'T' as u32 && shift && !ctrl && !alt
                     && HOOK_OCR.load(Ordering::SeqCst)
                 {
-                    Some((WM_HOTKEY, HK_OCR as usize))
+                    debounced(1).then_some((WM_HOTKEY, HK_OCR as usize))
                 } else if vk == 'C' as u32 && shift && !ctrl && !alt
                     && HOOK_PICKER.load(Ordering::SeqCst)
                 {
-                    Some((WM_HOTKEY, HK_PICKER as usize))
+                    debounced(2).then_some((WM_HOTKEY, HK_PICKER as usize))
                 } else if vk == 'T' as u32 && ctrl && !shift && !alt
                     && HOOK_TOPMOST.load(Ordering::SeqCst)
                 {
-                    Some((WM_HOTKEY, HK_TOPMOST as usize))
+                    debounced(3).then_some((WM_HOTKEY, HK_TOPMOST as usize))
                 } else {
                     None
                 };
@@ -210,6 +246,19 @@ unsafe extern "system" fn kbd_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     crate::input::send_dummy_key();
                     let _ = PostMessageW(Some(msg_hwnd()), msg, WPARAM(wp), LPARAM(0));
                     return LRESULT(1); // 吞掉按键
+                }
+                // 去抖窗口内的重复按键：不再触发动作，但依然吞掉，
+                // 防止长按时按键漏给系统（弹出原生剪贴板）
+                let ours = (vk == VK_V.0 as u32 && !shift && !ctrl && !alt
+                        && CLIP_TAKEOVER.load(Ordering::SeqCst))
+                    || (vk == 'T' as u32 && shift && !ctrl && !alt
+                        && HOOK_OCR.load(Ordering::SeqCst))
+                    || (vk == 'C' as u32 && shift && !ctrl && !alt
+                        && HOOK_PICKER.load(Ordering::SeqCst))
+                    || (vk == 'T' as u32 && ctrl && !shift && !alt
+                        && HOOK_TOPMOST.load(Ordering::SeqCst));
+                if ours {
+                    return LRESULT(1);
                 }
             }
         }
@@ -241,8 +290,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CLIPBOARDUPDATE => {
             if SUPPRESS_CLIPBOARD.load(Ordering::SeqCst) > 0 {
                 SUPPRESS_CLIPBOARD.fetch_sub(1, Ordering::SeqCst);
-            } else if read_clipboard() {
-                post_event(AppEvent::ClipboardChanged);
+            } else {
+                // 键盘钩子装在本线程：读剪贴板 + PNG 压缩可能耗数百毫秒，
+                // 若在此阻塞会让钩子超时、被系统绕过（全局按键卡顿）。
+                // 必须丢到独立线程执行。
+                std::thread::spawn(|| {
+                    if read_clipboard() {
+                        post_event(AppEvent::ClipboardChanged);
+                    }
+                });
             }
             LRESULT(0)
         }
