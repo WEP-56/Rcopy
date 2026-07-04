@@ -3927,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "rcopy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "png 0.17.16",

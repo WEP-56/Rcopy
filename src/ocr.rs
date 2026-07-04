@@ -1,3 +1,4 @@
+use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
@@ -5,26 +6,69 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTIT
 
 /// 列出系统已安装的 OCR 语言（供设置界面展示）
 pub fn available_languages() -> String {
-    (|| -> windows::core::Result<String> {
+    language_list()
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// (BCP-47 标签, 显示名) 列表，枚举失败返回空
+pub fn language_list() -> Vec<(String, String)> {
+    (|| -> windows::core::Result<Vec<(String, String)>> {
         let langs = OcrEngine::AvailableRecognizerLanguages()?;
-        let mut names = Vec::new();
+        let mut out = Vec::new();
         for lang in langs {
-            names.push(lang.DisplayName()?.to_string());
+            out.push((lang.LanguageTag()?.to_string(), lang.DisplayName()?.to_string()));
         }
-        Ok(names.join("、"))
+        Ok(out)
     })()
     .unwrap_or_default()
 }
 
-/// 对 BGRA 位图执行 OCR（阻塞，应在后台线程调用）
-pub fn recognize_bgra(bgra: Vec<u8>, w: i32, h: i32) -> Result<String, String> {
+/// 按配置创建 OCR 引擎：优先使用首选语言，不可用时回退系统用户语言。
+/// 返回 (引擎, 实际语言描述或回退说明)
+fn create_engine() -> Result<(OcrEngine, Option<String>), String> {
+    let preferred = crate::config::get().ocr_language;
+    if !preferred.is_empty() {
+        if let Ok(lang) = Language::CreateLanguage(&windows::core::HSTRING::from(&preferred)) {
+            if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+                return Ok((engine, None));
+            }
+        }
+        // 首选语言不可用：回退并提示排障
+        if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
+            return Ok((
+                engine,
+                Some(format!(
+                    "首选语言 {preferred} 未安装，已回退系统语言。\
+                     可在 Windows 设置 → 时间和语言 → 语言和区域 中添加该语言并安装\"文本识别\"可选功能。"
+                )),
+            ));
+        }
+        return Err(format!(
+            "首选语言 {preferred} 与系统语言均无可用 OCR 语言包。\
+             请在 Windows 设置 → 时间和语言 → 语言和区域 中添加语言，\
+             并在语言选项里安装\"文本识别\"功能后重试。"
+        ));
+    }
+    OcrEngine::TryCreateFromUserProfileLanguages().map(|e| (e, None)).map_err(|_| {
+        "无法创建 OCR 引擎：未检测到任何 OCR 语言包。\
+         请在 Windows 设置 → 时间和语言 → 语言和区域 中添加语言并安装\"文本识别\"功能。"
+            .to_string()
+    })
+}
+
+/// 对 BGRA 位图执行 OCR（阻塞，应在后台线程调用）。
+/// 成功返回 (识别文本, 备注)，备注非空时表示发生了语言回退等需要提示的情况。
+pub fn recognize_bgra(bgra: Vec<u8>, w: i32, h: i32) -> Result<(String, String), String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         recognize_bgra_inner(bgra, w, h)
     }))
     .unwrap_or_else(|_| Err("OCR 内部异常".into()))
 }
 
-fn recognize_bgra_inner(mut bgra: Vec<u8>, mut w: i32, mut h: i32) -> Result<String, String> {
+fn recognize_bgra_inner(mut bgra: Vec<u8>, mut w: i32, mut h: i32) -> Result<(String, String), String> {
     if w <= 0 || h <= 0 {
         return Err("选区无效".into());
     }
@@ -37,8 +81,7 @@ fn recognize_bgra_inner(mut bgra: Vec<u8>, mut w: i32, mut h: i32) -> Result<Str
     };
     let _ro = RoGuard(ro_initialized);
 
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-        .map_err(|_| "无法创建 OCR 引擎，请检查是否已安装语言包".to_string())?;
+    let (engine, note) = create_engine()?;
 
     // 引擎有最大尺寸限制，超出则降采样
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600) as i32;
@@ -100,7 +143,7 @@ fn recognize_bgra_inner(mut bgra: Vec<u8>, mut w: i32, mut h: i32) -> Result<Str
     if joined.trim().is_empty() {
         Err("未识别到文字".into())
     } else {
-        Ok(joined)
+        Ok((joined, note.unwrap_or_default()))
     }
 }
 

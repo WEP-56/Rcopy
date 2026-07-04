@@ -1,6 +1,6 @@
 [package]
 name = "rcopy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 build = "build.rs"
 description = "Win11 系统增强工具：剪贴板历史 / 截图 OCR / 吸色器"
@@ -33,6 +33,12 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Accessibility",
+    "Win32_Graphics_Dwm",
+    "Win32_Devices_Display",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Shutdown",
+    "Win32_System_Time",
     "Foundation",
     "Foundation_Collections",
     "Globalization",

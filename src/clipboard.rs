@@ -10,7 +10,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
-use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 
 struct OpenClipboardGuard;
 
@@ -47,6 +47,64 @@ pub fn set_image_rgba(rgba: &[u8], w: u32, h: u32, png: &[u8]) -> Result<(), Str
             Err("set image clipboard formats failed".into())
         }
     }
+}
+
+/// 以 CF_HDROP 写入文件列表（供 Explorer / 聊天窗口 / 编辑器粘贴文件），
+/// 同时附带 CF_UNICODETEXT 路径文本，纯文本目标也能粘贴出路径。
+pub fn set_file_drop(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("no files".into());
+    }
+    // DROPFILES 头（20 字节）+ 双 NUL 结尾的宽字符路径列表
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.as_os_str().to_string_lossy().encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt: windows::Win32::Foundation::POINT,
+        f_nc: i32,
+        f_wide: i32,
+    }
+    let header = DropFiles {
+        p_files: size_of::<DropFiles>() as u32,
+        pt: Default::default(),
+        f_nc: 0,
+        f_wide: 1,
+    };
+    let mut data = Vec::with_capacity(size_of::<DropFiles>() + wide.len() * 2);
+    data.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            (&header as *const DropFiles).cast::<u8>(),
+            size_of::<DropFiles>(),
+        )
+    });
+    data.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
+    });
+
+    let text: Vec<u16> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let text_bytes =
+        unsafe { std::slice::from_raw_parts(text.as_ptr().cast::<u8>(), text.len() * 2) };
+
+    unsafe {
+        let _guard = open_clipboard_retry()?;
+        EmptyClipboard().map_err(|e| format!("empty clipboard failed: {e}"))?;
+        set_global_clipboard_data(CF_HDROP.0 as u32, &data)?;
+        let _ = set_global_clipboard_data(CF_UNICODETEXT.0 as u32, text_bytes);
+    }
+    Ok(())
 }
 
 unsafe fn open_clipboard_retry() -> Result<OpenClipboardGuard, String> {

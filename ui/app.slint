@@ -1,4 +1,13 @@
-import { Button, Switch, SpinBox, ScrollView, ListView, VerticalBox, HorizontalBox, LineEdit, TextEdit, ComboBox, Palette } from "std-widgets.slint";
+import { Button, Switch, SpinBox, ScrollView, ListView, VerticalBox, HorizontalBox, LineEdit, TextEdit, ComboBox, Slider, Palette } from "std-widgets.slint";
+
+// Rust 侧通过该全局设置窗口配色（0 跟随系统 / 1 亮 / 2 暗）。
+// Palette 全局按组件实例隔离，每个窗口创建后调用一次。
+export global ThemeBridge {
+    public function apply(mode: int) {
+        if (mode == 1) { Palette.color-scheme = ColorScheme.light; }
+        if (mode == 2) { Palette.color-scheme = ColorScheme.dark; }
+    }
+}
 
 // ---------- 共享数据结构 ----------
 
@@ -15,7 +24,25 @@ export struct ShortcutItemUI {
     name: string,
     keys: string,
     desc: string,
+    section: string, // "RCopy" / "Windows"
     enabled: bool,
+}
+
+export struct CommandItemUI {
+    name: string,
+    desc: string,
+    keys: string,
+}
+
+export struct ColorSwatchUI {
+    hex: string,
+    c: color,
+}
+
+export struct BrightnessItemUI {
+    name: string,
+    value: int,
+    supported: bool,
 }
 
 // ---------- Fluent 侧边导航项 ----------
@@ -26,7 +53,7 @@ component NavItem inherits Rectangle {
     in property <bool> active;
     callback clicked;
 
-    height: 40px;
+    height: 36px;
     border-radius: 6px;
     background: active ? Palette.alternate-background : (ta.has-hover ? Palette.alternate-background.with-alpha(0.5) : transparent);
     animate background { duration: 100ms; }
@@ -108,40 +135,86 @@ component PageTitle inherits VerticalLayout {
 
 export component SettingsWindow inherits Window {
     title: "RCopy 设置";
-    preferred-width: 860px;
-    preferred-height: 620px;
-    min-width: 680px;
-    min-height: 480px;
+    preferred-width: 900px;
+    preferred-height: 640px;
+    min-width: 720px;
+    min-height: 500px;
     background: Palette.background;
 
     in-out property <int> page: 0;
 
-    // 配置绑定
+    // ---- 配置绑定 ----
     in-out property <bool> clip-enabled: true;
     in-out property <bool> clip-auto-paste: true;
     in-out property <int> clip-max-text: 100;
     in-out property <int> clip-max-image: 10;
+    in-out property <int> clip-default-action: 0;
     in-out property <bool> ocr-enabled: true;
+    in property <[string]> ocr-lang-names: [];
+    in-out property <int> ocr-lang-index: 0;
+    in property <string> ocr-langs: "";
     in-out property <bool> picker-enabled: true;
-    in-out property <int> picker-format: 0; // 0 HEX, 1 RGB
+    in-out property <int> picker-format: 0;
+    in property <[ColorSwatchUI]> picker-history: [];
     in-out property <bool> topmost-enabled: true;
+    in-out property <bool> topmost-border: true;
+    in-out property <string> topmost-border-color: "#0078D4";
+    in-out property <int> topmost-border-thickness: 3;
+    in-out property <int> topmost-border-opacity: 85;
+    in-out property <bool> topmost-fullscreen-protect: true;
+    in-out property <string> topmost-exclude: "";
+    in property <[string]> topmost-list: [];
+    in-out property <bool> awake-active: false;
+    in-out property <bool> awake-keep-display: true;
+    in property <string> awake-status: "未开启";
+    in-out property <int> awake-custom-min: 45;
+    in-out property <string> awake-until: "";
     in-out property <bool> ruler-enabled: true;
     in-out property <bool> shortcut-guide-enabled: true;
     in-out property <bool> mouse-find-enabled: true;
     in-out property <bool> mouse-click-highlight: false;
+    in-out property <string> mouse-highlight-color: "#0078D4";
+    in-out property <int> mouse-highlight-radius: 26;
+    in-out property <int> mouse-highlight-duration: 650;
     in-out property <bool> crop-lock-enabled: true;
-    in-out property <bool> awake-active: false;
+    in-out property <bool> palette-enabled: true;
+    in-out property <bool> grab-move-enabled: false;
+    in-out property <int> grab-move-modifier: 0;
+    in-out property <string> grab-move-exclude: "";
+    in-out property <bool> light-switch-enabled: false;
+    in-out property <int> light-switch-mode: 0;
+    in-out property <string> light-time-light: "07:00";
+    in-out property <string> light-time-dark: "19:00";
+    in-out property <string> light-lat: "39.9";
+    in-out property <string> light-lon: "116.4";
+    in-out property <bool> display-ctrl-enabled: false;
+    in property <[BrightnessItemUI]> brightness-list: [];
+    in property <[string]> workspace-list: [];
+    in-out property <string> workspace-name: "";
+    in-out property <int> ui-theme: 0;
     in-out property <bool> autostart: false;
     in property <string> hotkey-warning: "";
-    in property <string> ocr-langs: "";
 
     callback config-changed();
     callback clear-history();
     callback toggle-awake(bool);
+    callback awake-for(int);         // 分钟
+    callback awake-until-time(string);
     callback open-shortcut-guide();
     callback start-ruler();
     callback find-mouse();
     callback start-crop-lock();
+    callback copy-color(string);
+    callback clear-color-history();
+    callback open-color-editor();
+    callback refresh-topmost();
+    callback unpin-all-topmost();
+    callback theme-toggle-now();
+    callback refresh-brightness();
+    callback set-brightness(int, int); // 索引, 0-100
+    callback save-workspace(string);
+    callback launch-workspace(int);
+    callback delete-workspace(int);
 
     HorizontalLayout {
         // 侧边栏
@@ -172,10 +245,12 @@ export component SettingsWindow inherits Window {
                 NavItem { label: "截图 OCR"; glyph: "\u{E722}"; active: root.page == 2; clicked => { root.page = 2; } }
                 NavItem { label: "吸色器"; glyph: "\u{E790}"; active: root.page == 3; clicked => { root.page = 3; } }
                 NavItem { label: "窗口置顶"; glyph: "\u{E718}"; active: root.page == 4; clicked => { root.page = 4; } }
-                NavItem { label: "阻止休眠"; glyph: "\u{E823}"; active: root.page == 5; clicked => { root.page = 5; } }
+                NavItem { label: "保持唤醒"; glyph: "\u{E823}"; active: root.page == 5; clicked => { root.page = 5; } }
                 NavItem { label: "扩展工具"; glyph: "\u{E945}"; active: root.page == 6; clicked => { root.page = 6; } }
+                NavItem { label: "窗口与主题"; glyph: "\u{E771}"; active: root.page == 7; clicked => { root.page = 7; } }
+                NavItem { label: "工作区"; glyph: "\u{E8F1}"; active: root.page == 8; clicked => { root.page = 8; } }
                 Rectangle { vertical-stretch: 1; }
-                NavItem { label: "关于"; glyph: "\u{E946}"; active: root.page == 7; clicked => { root.page = 7; } }
+                NavItem { label: "关于"; glyph: "\u{E946}"; active: root.page == 9; clicked => { root.page = 9; } }
             }
         }
 
@@ -190,6 +265,7 @@ export component SettingsWindow inherits Window {
                     spacing: 10px;
                     alignment: start;
 
+                    // ---- 常规 ----
                     if root.page == 0: VerticalLayout {
                         spacing: 10px;
                         PageTitle { title: "常规"; desc: "应用全局设置"; }
@@ -198,6 +274,23 @@ export component SettingsWindow inherits Window {
                             subtitle: "登录 Windows 后在后台自动运行 RCopy";
                             Switch {
                                 checked <=> root.autostart;
+                                toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "界面主题";
+                            subtitle: "RCopy 自身窗口的配色方案。切回\"跟随系统\"需重启应用生效。";
+                            ComboBox {
+                                model: ["跟随系统", "亮色", "暗色"];
+                                current-index <=> root.ui-theme;
+                                selected => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "命令面板";
+                            subtitle: "快捷键：Win + Shift + P，搜索并执行 RCopy 功能与常用系统命令";
+                            Switch {
+                                checked <=> root.palette-enabled;
                                 toggled => { root.config-changed(); }
                             }
                         }
@@ -218,9 +311,10 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
+                    // ---- 剪贴板历史 ----
                     if root.page == 1: VerticalLayout {
                         spacing: 10px;
-                        PageTitle { title: "剪贴板历史"; desc: "按 Win + V 打开增强版剪贴板历史，支持文本与图片、搜索、固定常用条目。"; }
+                        PageTitle { title: "剪贴板历史"; desc: "按 Win + V 打开增强版剪贴板历史，支持文本与图片、搜索、固定常用条目。条目上悬停可见更多动作：粘贴纯文本、图片 OCR、粘贴为临时文件。"; }
                         SettingCard {
                             title: "启用剪贴板历史";
                             subtitle: "快捷键：Win + V（接管系统原生剪贴板历史）";
@@ -231,10 +325,19 @@ export component SettingsWindow inherits Window {
                         }
                         SettingCard {
                             title: "选中后自动粘贴";
-                            subtitle: "选择历史条目后自动粘贴到之前的窗口，无需再按 Ctrl+V";
+                            subtitle: "选择历史条目后自动粘贴到之前的窗口，无需再按 Ctrl+V。注意：管理员权限窗口（UIPI）可能拒绝注入的按键。";
                             Switch {
                                 checked <=> root.clip-auto-paste;
                                 toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "默认粘贴动作";
+                            subtitle: "在弹窗中按 Enter / 单击条目时执行的动作（Ctrl+Enter 纯文本/OCR，Alt+Enter 临时文件）";
+                            ComboBox {
+                                model: ["直接粘贴", "粘贴为纯文本", "粘贴为临时文件"];
+                                current-index <=> root.clip-default-action;
+                                selected => { root.config-changed(); }
                             }
                         }
                         SettingCard {
@@ -257,7 +360,7 @@ export component SettingsWindow inherits Window {
                         }
                         SettingCard {
                             title: "清空历史";
-                            subtitle: "删除所有历史记录（包括已固定条目）";
+                            subtitle: "删除所有历史记录（包括已固定条目）。临时文件目录按 3 天 / 256 MB 自动清理。";
                             Button {
                                 text: "清空";
                                 clicked => { root.clear-history(); }
@@ -265,9 +368,10 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
+                    // ---- 截图 OCR ----
                     if root.page == 2: VerticalLayout {
                         spacing: 10px;
-                        PageTitle { title: "截图 OCR"; desc: "按 Win + Shift + T 框选屏幕区域，自动识别文字并复制到剪贴板。使用 Windows 系统内置 OCR 引擎，无需联网。"; }
+                        PageTitle { title: "截图 OCR"; desc: "按 Win + Shift + T 框选屏幕区域，自动识别文字并复制到剪贴板。框选时按住 Shift 可移动已有选区。使用 Windows 系统内置 OCR 引擎，无需联网。"; }
                         SettingCard {
                             title: "启用截图 OCR";
                             subtitle: "快捷键：Win + Shift + T";
@@ -277,14 +381,40 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         SettingCard {
-                            title: "可用识别语言";
-                            subtitle: root.ocr-langs == "" ? "（未检测到语言包，请在 Windows 设置 → 时间和语言 中添加）" : root.ocr-langs;
+                            title: "首选识别语言";
+                            subtitle: "指定语言未安装时自动回退系统语言并提示";
+                            ComboBox {
+                                min-width: 200px;
+                                model: root.ocr-lang-names;
+                                current-index <=> root.ocr-lang-index;
+                                selected => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "系统已安装的 OCR 语言";
+                            subtitle: root.ocr-langs == "" ? "（未检测到语言包）" : root.ocr-langs;
+                        }
+                        if root.ocr-langs == "": Rectangle {
+                            background: #9d5d0022;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #9d5d00;
+                            HorizontalLayout {
+                                padding: 14px;
+                                Text {
+                                    text: "⚠ 未检测到任何 OCR 语言包。排障步骤：\n1. 打开 Windows 设置 → 时间和语言 → 语言和区域\n2. 添加目标语言（或点击已有语言的\"语言选项\"）\n3. 确认\"文本识别\"可选功能已安装\n4. 重启 RCopy 后重试";
+                                    color: Palette.foreground;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                     }
 
+                    // ---- 吸色器 ----
                     if root.page == 3: VerticalLayout {
                         spacing: 10px;
-                        PageTitle { title: "吸色器"; desc: "按 Win + Shift + C 取屏幕上任意像素的颜色，点击复制颜色值。"; }
+                        PageTitle { title: "吸色器"; desc: "按 Win + Shift + C 取屏幕上任意像素的颜色。滚轮缩放放大镜，空格冻结画面，E 打开颜色编辑器，点击复制颜色值。"; }
                         SettingCard {
                             title: "启用吸色器";
                             subtitle: "快捷键：Win + Shift + C";
@@ -297,16 +427,61 @@ export component SettingsWindow inherits Window {
                             title: "复制格式";
                             subtitle: "点击取色后复制到剪贴板的格式";
                             ComboBox {
-                                model: ["HEX（#RRGGBB）", "RGB（r, g, b）"];
+                                model: ["HEX（#RRGGBB）", "RGB（r, g, b）", "HSL", "HSV", "CMYK"];
                                 current-index <=> root.picker-format;
                                 selected => { root.config-changed(); }
                             }
                         }
+                        SettingCard {
+                            title: "颜色编辑器";
+                            subtitle: "以 HEX / RGB / HSV 微调颜色并复制任意格式";
+                            Button {
+                                text: "打开";
+                                clicked => { root.open-color-editor(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "颜色历史";
+                            subtitle: root.picker-history.length == 0 ? "暂无取色记录" : "点击色块以配置的格式复制";
+                            Button {
+                                text: "清空";
+                                enabled: root.picker-history.length > 0;
+                                clicked => { root.clear-color-history(); }
+                            }
+                        }
+                        if root.picker-history.length > 0: Rectangle {
+                            background: Palette.control-background;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                alignment: start;
+                                for sw in root.picker-history: Rectangle {
+                                    width: 44px; height: 44px;
+                                    border-radius: 6px;
+                                    background: sw.c;
+                                    border-width: 1px;
+                                    border-color: Palette.border;
+                                    sw-ta := TouchArea {
+                                        clicked => { root.copy-color(sw.hex); }
+                                    }
+                                    if sw-ta.has-hover: Rectangle {
+                                        y: parent.height - 16px;
+                                        height: 16px;
+                                        background: #000000aa;
+                                        Text { text: sw.hex; color: white; font-size: 8px; }
+                                    }
+                                }
+                            }
+                        }
                     }
 
+                    // ---- 窗口置顶 ----
                     if root.page == 4: VerticalLayout {
                         spacing: 10px;
-                        PageTitle { title: "窗口置顶"; desc: "按 Win + Ctrl + T 将当前窗口固定在最前，再按一次取消。"; }
+                        PageTitle { title: "窗口置顶"; desc: "按 Win + Ctrl + T 将当前窗口固定在最前，再按一次取消。可为置顶窗口显示彩色边框。"; }
                         SettingCard {
                             title: "启用窗口置顶";
                             subtitle: "快捷键：Win + Ctrl + T";
@@ -315,27 +490,144 @@ export component SettingsWindow inherits Window {
                                 toggled => { root.config-changed(); }
                             }
                         }
+                        SettingCard {
+                            title: "置顶窗口边框";
+                            subtitle: "为已置顶窗口绘制可见边框，一眼看出哪个窗口被置顶";
+                            Switch {
+                                checked <=> root.topmost-border;
+                                toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "边框样式";
+                            subtitle: "颜色（#RRGGBB）· 粗细（像素）· 不透明度（%）";
+                            LineEdit {
+                                width: 90px;
+                                text <=> root.topmost-border-color;
+                                edited => { root.config-changed(); }
+                            }
+                            SpinBox {
+                                minimum: 1; maximum: 12;
+                                value <=> root.topmost-border-thickness;
+                                edited => { root.config-changed(); }
+                            }
+                            SpinBox {
+                                minimum: 10; maximum: 100;
+                                value <=> root.topmost-border-opacity;
+                                edited => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "全屏窗口保护";
+                            subtitle: "全屏游戏 / 全屏视频不响应置顶快捷键，避免干扰";
+                            Switch {
+                                checked <=> root.topmost-fullscreen-protect;
+                                toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "排除应用";
+                            subtitle: "进程名或窗口类名，逗号或换行分隔（如 game.exe, Photoshop）";
+                        }
+                        TextEdit {
+                            height: 72px;
+                            text <=> root.topmost-exclude;
+                            edited => { root.config-changed(); }
+                        }
+                        SettingCard {
+                            title: "当前已置顶窗口";
+                            subtitle: root.topmost-list.length == 0 ? "暂无由 RCopy 置顶的窗口" : root.topmost-list.length + " 个窗口";
+                            Button {
+                                text: "刷新";
+                                clicked => { root.refresh-topmost(); }
+                            }
+                            Button {
+                                text: "全部取消置顶";
+                                enabled: root.topmost-list.length > 0;
+                                clicked => { root.unpin-all-topmost(); }
+                            }
+                        }
+                        for title in root.topmost-list: Rectangle {
+                            background: Palette.control-background;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            height: 40px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                Text {
+                                    text: title;
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
                     }
 
+                    // ---- 保持唤醒 ----
                     if root.page == 5: VerticalLayout {
                         spacing: 10px;
-                        PageTitle { title: "阻止休眠"; desc: "临时阻止电脑进入睡眠 / 关闭屏幕（适合下载、编译等长时间任务），也可从托盘菜单快速切换。"; }
+                        PageTitle { title: "保持唤醒"; desc: "临时阻止电脑进入睡眠（适合下载、编译等长时间任务），支持无限期、定时与到期时刻三种模式，也可从托盘菜单快速切换。注意：不阻止手动锁屏与合盖动作，仅阻止系统自动睡眠/熄屏。"; }
                         SettingCard {
-                            title: "保持唤醒";
-                            subtitle: root.awake-active ? "当前已阻止系统休眠与屏幕关闭" : "当前使用系统默认电源计划";
+                            title: "当前状态";
+                            subtitle: root.awake-status;
                             Switch {
                                 checked <=> root.awake-active;
                                 toggled => { root.toggle-awake(root.awake-active); }
                             }
                         }
+                        SettingCard {
+                            title: "同时保持屏幕常亮";
+                            subtitle: "关闭后仅阻止系统睡眠，屏幕仍可按电源计划自动关闭";
+                            Switch {
+                                checked <=> root.awake-keep-display;
+                                toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "定时保持";
+                            subtitle: "到期后自动恢复系统默认电源行为";
+                            Button { text: "30 分钟"; clicked => { root.awake-for(30); } }
+                            Button { text: "1 小时"; clicked => { root.awake-for(60); } }
+                            Button { text: "2 小时"; clicked => { root.awake-for(120); } }
+                        }
+                        SettingCard {
+                            title: "自定义时长（分钟）";
+                            subtitle: "";
+                            SpinBox {
+                                minimum: 1; maximum: 1440;
+                                value <=> root.awake-custom-min;
+                            }
+                            Button {
+                                text: "开始";
+                                clicked => { root.awake-for(root.awake-custom-min); }
+                            }
+                        }
+                        SettingCard {
+                            title: "保持到指定时刻";
+                            subtitle: "24 小时制 HH:MM，早于当前时刻则视为次日";
+                            LineEdit {
+                                width: 90px;
+                                placeholder-text: "22:30";
+                                text <=> root.awake-until;
+                            }
+                            Button {
+                                text: "开始";
+                                clicked => { root.awake-until-time(root.awake-until); }
+                            }
+                        }
                     }
 
+                    // ---- 扩展工具 ----
                     if root.page == 6: VerticalLayout {
                         spacing: 10px;
                         PageTitle { title: "扩展工具"; desc: "屏幕测量、快捷键发现、鼠标定位和静态截图窗口。"; }
                         SettingCard {
                             title: "屏幕尺";
-                            subtitle: "快捷键：Win + Ctrl + Shift + M";
+                            subtitle: "快捷键：Win + Ctrl + Shift + M。拖动测量矩形；Tab 或 H/V 切换水平/垂直边缘检测模式。";
                             Switch {
                                 checked <=> root.ruler-enabled;
                                 toggled => { root.config-changed(); }
@@ -347,7 +639,7 @@ export component SettingsWindow inherits Window {
                         }
                         SettingCard {
                             title: "快捷键面板";
-                            subtitle: "快捷键：Win + Shift + /";
+                            subtitle: "快捷键：Win + Shift + /。含 RCopy 与常用 Windows 快捷键，支持搜索。";
                             Switch {
                                 checked <=> root.shortcut-guide-enabled;
                                 toggled => { root.config-changed(); }
@@ -371,10 +663,29 @@ export component SettingsWindow inherits Window {
                         }
                         SettingCard {
                             title: "鼠标点击高亮";
-                            subtitle: "开启后左键、右键、中键点击会显示短暂圆环";
+                            subtitle: "开启后左键、右键、中键点击会显示短暂圆环。Win + Shift + H 可随时临时切换（演示模式）。";
                             Switch {
                                 checked <=> root.mouse-click-highlight;
                                 toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "高亮样式";
+                            subtitle: "颜色（#RRGGBB）· 半径（像素）· 持续时间（毫秒）";
+                            LineEdit {
+                                width: 90px;
+                                text <=> root.mouse-highlight-color;
+                                edited => { root.config-changed(); }
+                            }
+                            SpinBox {
+                                minimum: 8; maximum: 90;
+                                value <=> root.mouse-highlight-radius;
+                                edited => { root.config-changed(); }
+                            }
+                            SpinBox {
+                                minimum: 150; maximum: 3000;
+                                value <=> root.mouse-highlight-duration;
+                                edited => { root.config-changed(); }
                             }
                         }
                         SettingCard {
@@ -391,12 +702,191 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
+                    // ---- 窗口与主题 ----
                     if root.page == 7: VerticalLayout {
+                        spacing: 10px;
+                        PageTitle { title: "窗口与主题"; desc: "窗口拖动增强、亮/暗主题定时切换和外接显示器亮度。"; }
+                        SettingCard {
+                            title: "任意位置拖动窗口（Grab And Move）";
+                            subtitle: "按住修饰键后在窗口任意区域左键拖动移动、右键拖动调整大小。与绘图 / 游戏软件的修饰键操作可能冲突，默认关闭。";
+                            Switch {
+                                checked <=> root.grab-move-enabled;
+                                toggled => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "拖动修饰键";
+                            subtitle: "";
+                            ComboBox {
+                                model: ["Alt", "Ctrl + Alt", "Shift + Alt"];
+                                current-index <=> root.grab-move-modifier;
+                                selected => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "拖动排除应用";
+                            subtitle: "进程名或窗口类名，逗号或换行分隔。全屏窗口自动受保护。";
+                        }
+                        TextEdit {
+                            height: 64px;
+                            text <=> root.grab-move-exclude;
+                            edited => { root.config-changed(); }
+                        }
+                        SettingCard {
+                            title: "亮/暗主题切换（Light Switch）";
+                            subtitle: "快捷键：Win + Ctrl + Shift + D 手动切换。切换会同时修改系统与应用主题。";
+                            Switch {
+                                checked <=> root.light-switch-enabled;
+                                toggled => { root.config-changed(); }
+                            }
+                            Button {
+                                text: "立即切换";
+                                clicked => { root.theme-toggle-now(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "自动切换模式";
+                            subtitle: "定时模式只在切换时刻生效，期间的手动修改会被保留";
+                            ComboBox {
+                                model: ["仅手动", "固定时间", "日出日落"];
+                                current-index <=> root.light-switch-mode;
+                                selected => { root.config-changed(); }
+                            }
+                        }
+                        if root.light-switch-mode == 1: SettingCard {
+                            title: "固定时间";
+                            subtitle: "切换到亮色 / 暗色的时刻（HH:MM）";
+                            LineEdit {
+                                width: 80px;
+                                text <=> root.light-time-light;
+                                edited => { root.config-changed(); }
+                            }
+                            LineEdit {
+                                width: 80px;
+                                text <=> root.light-time-dark;
+                                edited => { root.config-changed(); }
+                            }
+                        }
+                        if root.light-switch-mode == 2: SettingCard {
+                            title: "位置（纬度 / 经度）";
+                            subtitle: "用于计算日出日落时刻，如北京 39.9 / 116.4";
+                            LineEdit {
+                                width: 80px;
+                                text <=> root.light-lat;
+                                edited => { root.config-changed(); }
+                            }
+                            LineEdit {
+                                width: 80px;
+                                text <=> root.light-lon;
+                                edited => { root.config-changed(); }
+                            }
+                        }
+                        SettingCard {
+                            title: "显示器亮度（DDC/CI）";
+                            subtitle: "快捷键：Win + Ctrl + Shift + ↑/↓ 调整光标所在显示器。笔记本内屏与部分显示器不支持。";
+                            Switch {
+                                checked <=> root.display-ctrl-enabled;
+                                toggled => { root.config-changed(); }
+                            }
+                            Button {
+                                text: "刷新列表";
+                                clicked => { root.refresh-brightness(); }
+                            }
+                        }
+                        for mon[mi] in root.brightness-list: Rectangle {
+                            background: Palette.control-background;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            height: 56px;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 14px;
+                                Text {
+                                    text: mon.name;
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    width: 220px;
+                                    overflow: elide;
+                                }
+                                if mon.supported: Slider {
+                                    minimum: 0; maximum: 100;
+                                    value: mon.value;
+                                    changed(v) => { root.set-brightness(mi, Math.round(v)); }
+                                }
+                                if !mon.supported: Text {
+                                    text: "不支持 DDC/CI";
+                                    font-size: 12px;
+                                    color: Palette.foreground.with-alpha(0.5);
+                                    vertical-alignment: center;
+                                }
+                                if mon.supported: Text {
+                                    text: mon.value + "%";
+                                    font-size: 12px;
+                                    width: 40px;
+                                    color: Palette.foreground.with-alpha(0.7);
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- 工作区 ----
+                    if root.page == 8: VerticalLayout {
+                        spacing: 10px;
+                        PageTitle { title: "工作区"; desc: "保存当前打开的应用组，一键重新启动并尽力恢复窗口位置。位置恢复受应用自身启动行为影响，为尽力而为。"; }
+                        SettingCard {
+                            title: "保存当前应用组";
+                            subtitle: "记录当前所有可见窗口的程序与位置";
+                            LineEdit {
+                                width: 140px;
+                                placeholder-text: "工作区名称";
+                                text <=> root.workspace-name;
+                            }
+                            Button {
+                                text: "保存";
+                                enabled: root.workspace-name != "";
+                                clicked => { root.save-workspace(root.workspace-name); }
+                            }
+                        }
+                        for ws[wi] in root.workspace-list: Rectangle {
+                            background: Palette.control-background;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            height: 52px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                Text {
+                                    text: ws;
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                Button {
+                                    text: "启动";
+                                    clicked => { root.launch-workspace(wi); }
+                                }
+                                Button {
+                                    text: "删除";
+                                    clicked => { root.delete-workspace(wi); }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- 关于 ----
+                    if root.page == 9: VerticalLayout {
                         spacing: 10px;
                         PageTitle { title: "关于"; desc: ""; }
                         SettingCard {
-                            title: "RCopy v0.1.0";
-                            subtitle: "基于 Rust + Slint 的 Win11 系统增强工具，无 WebView、低内存占用。\n\n快捷键一览：\nWin + V — 剪贴板历史\nWin + Shift + T — 截图 OCR\nWin + Shift + C — 吸色器\nWin + Ctrl + T — 窗口置顶\nWin + Ctrl + Shift + M — 屏幕尺\nWin + Shift + / — 快捷键面板\nWin + Shift + F — 查找鼠标\nWin + Ctrl + Shift + S — 静态截图窗口";
+                            title: "RCopy v0.2.0";
+                            subtitle: "基于 Rust + Slint 的 Win11 系统增强工具，无 WebView、低内存占用。\n\n快捷键一览：\nWin + V — 剪贴板历史\nWin + Shift + T — 截图 OCR\nWin + Shift + C — 吸色器\nWin + Ctrl + T — 窗口置顶\nWin + Ctrl + Shift + M — 屏幕尺\nWin + Shift + / — 快捷键面板\nWin + Shift + F — 查找鼠标\nWin + Shift + H — 演示模式（点击高亮）\nWin + Ctrl + Shift + S — 静态截图窗口\nWin + Shift + P — 命令面板\nWin + Ctrl + Shift + D — 切换亮/暗主题\nWin + Ctrl + Shift + ↑/↓ — 显示器亮度";
                         }
                     }
                 }
@@ -418,14 +908,21 @@ export component ClipboardPopup inherits Window {
 
     in property <[ClipItemUI]> items;
     in-out property <int> selected: 0;
-    callback choose(int);       // index
+    callback choose(int);       // index，默认动作
+    callback action(int, int);  // index, 动作：1 = 纯文本/OCR, 2 = 临时文件
     callback pin-toggle(int);   // index
     callback remove(int);       // index
     callback dismiss();
     callback filter-changed(string);
+    callback ensure-visible(int); // 让选中条目滚动进可视区（Rust 计算变高条目偏移）
+
+    // Rust 侧滚动控制
+    in-out property <length> list-vp-y <=> lv.viewport-y;
+    out property <length> list-h: lv.height;
 
     public function reset() {
         root.selected = 0;
+        lv.viewport-y = 0;
         search.text = "";
         search.focus();
     }
@@ -437,15 +934,29 @@ export component ClipboardPopup inherits Window {
                 return accept;
             }
             if (event.text == Key.UpArrow) {
-                if (root.selected > 0) { root.selected -= 1; }
+                if (root.selected > 0) {
+                    root.selected -= 1;
+                    root.ensure-visible(root.selected);
+                }
                 return accept;
             }
             if (event.text == Key.DownArrow) {
-                if (root.selected < root.items.length - 1) { root.selected += 1; }
+                if (root.selected < root.items.length - 1) {
+                    root.selected += 1;
+                    root.ensure-visible(root.selected);
+                }
                 return accept;
             }
             if (event.text == Key.Return) {
-                if (root.items.length > 0) { root.choose(root.selected); }
+                if (root.items.length > 0) {
+                    if (event.modifiers.control) {
+                        root.action(root.selected, 1);
+                    } else if (event.modifiers.alt) {
+                        root.action(root.selected, 2);
+                    } else {
+                        root.choose(root.selected);
+                    }
+                }
                 return accept;
             }
             return reject;
@@ -466,6 +977,7 @@ export component ClipboardPopup inherits Window {
                     placeholder-text: "搜索剪贴板历史…";
                     edited(text) => {
                         root.selected = 0;
+                        lv.viewport-y = 0;
                         root.filter-changed(text);
                     }
                     accepted(text) => {
@@ -473,105 +985,176 @@ export component ClipboardPopup inherits Window {
                     }
                 }
 
-                if root.items.length == 0: Rectangle {
+                Rectangle {
                     vertical-stretch: 1;
-                    Text {
+
+                    if root.items.length == 0: Text {
                         text: "暂无剪贴板历史\n复制的内容会出现在这里";
                         horizontal-alignment: center;
+                        vertical-alignment: center;
                         color: Palette.foreground.with-alpha(0.5);
                         font-size: 13px;
                     }
-                }
 
-                if root.items.length > 0: ListView {
-                    vertical-stretch: 1;
-                    for item[idx] in root.items: Rectangle {
-                        height: item.kind == 0 ? 64px : 96px;
-                        border-radius: 6px;
-                        clip: true;
-                        background: root.selected == idx
-                            ? Palette.accent-background.with-alpha(0.15)
-                            : (item-ta.has-hover ? Palette.alternate-background : transparent);
+                    lv := ListView {
+                        width: 100%;
+                        height: 100%;
+                        for item[idx] in root.items: Rectangle {
+                            height: item.kind == 0 ? 64px : 96px;
+                            border-radius: 6px;
+                            clip: true;
+                            background: root.selected == idx
+                                ? Palette.accent-background.with-alpha(0.15)
+                                : (item-ta.has-hover ? Palette.alternate-background : transparent);
 
-                        Rectangle {
-                            x: 0; y: parent.height * 20%;
-                            width: 3px; height: parent.height * 60%;
-                            border-radius: 1.5px;
-                            background: Palette.accent-background;
-                            opacity: root.selected == idx ? 1 : 0;
-                        }
+                            // 悬停判定：行本体或工具条上任一按钮
+                            property <bool> acts: item-ta.has-hover || a1.has-hover || a2.has-hover || a3.has-hover || a4.has-hover;
 
-                        item-ta := TouchArea {
-                            clicked => { root.choose(idx); }
-                        }
-
-                        HorizontalLayout {
-                            padding: 10px;
-                            spacing: 8px;
-
-                            if item.kind == 0: VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 2px;
-                                Text {
-                                    text: item.text;
-                                    wrap: word-wrap;
-                                    overflow: elide;
-                                    font-size: 13px;
-                                    color: Palette.foreground;
-                                    vertical-stretch: 1;
-                                }
-                                Text {
-                                    text: item.time;
-                                    font-size: 10px;
-                                    color: Palette.foreground.with-alpha(0.45);
-                                }
+                            Rectangle {
+                                x: 0; y: parent.height * 20%;
+                                width: 3px; height: parent.height * 60%;
+                                border-radius: 1.5px;
+                                background: Palette.accent-background;
+                                opacity: root.selected == idx ? 1 : 0;
                             }
-                            if item.kind == 1: HorizontalLayout {
+
+                            item-ta := TouchArea {
+                                clicked => { root.choose(idx); }
+                            }
+
+                            HorizontalLayout {
+                                padding: 10px;
                                 spacing: 8px;
-                                horizontal-stretch: 1;
-                                Image {
-                                    source: item.thumb;
-                                    image-fit: contain;
-                                    horizontal-alignment: left;
-                                }
-                                VerticalLayout {
-                                    alignment: end;
+
+                                if item.kind == 0: VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
                                     Text {
-                                        text: item.text + " · " + item.time;
+                                        text: item.text;
+                                        wrap: word-wrap;
+                                        overflow: elide;
+                                        font-size: 13px;
+                                        color: Palette.foreground;
+                                        vertical-stretch: 1;
+                                    }
+                                    Text {
+                                        text: item.time;
                                         font-size: 10px;
                                         color: Palette.foreground.with-alpha(0.45);
                                     }
                                 }
+                                if item.kind == 1: HorizontalLayout {
+                                    spacing: 8px;
+                                    horizontal-stretch: 1;
+                                    Image {
+                                        source: item.thumb;
+                                        image-fit: contain;
+                                        horizontal-alignment: left;
+                                    }
+                                    VerticalLayout {
+                                        alignment: end;
+                                        Text {
+                                            text: item.text + " · " + item.time;
+                                            font-size: 10px;
+                                            color: Palette.foreground.with-alpha(0.45);
+                                        }
+                                    }
+                                }
                             }
 
-                            VerticalLayout {
-                                alignment: center;
-                                spacing: 4px;
-                                width: 26px;
-                                if item-ta.has-hover || item.pinned: Rectangle {
-                                    width: 24px; height: 24px;
-                                    border-radius: 4px;
-                                    background: pin-ta.has-hover ? Palette.alternate-background : transparent;
-                                    Text {
-                                        text: "\u{E718}";
-                                        font-family: "Segoe Fluent Icons";
-                                        font-size: 12px;
-                                        color: item.pinned ? Palette.accent-background : Palette.foreground;
-                                        opacity: item.pinned ? 1 : 0.55;
+                            // 固定角标（未悬停时提示该条已固定）
+                            Text {
+                                visible: item.pinned && !acts;
+                                x: parent.width - 22px;
+                                y: 6px;
+                                text: "\u{E718}";
+                                font-family: "Segoe Fluent Icons";
+                                font-size: 11px;
+                                color: Palette.accent-background;
+                            }
+
+                            // 悬浮动作工具条：常驻元素，仅切换可见性（避免 hover 抢占导致闪烁）
+                            Rectangle {
+                                visible: acts;
+                                x: parent.width - self.width - 6px;
+                                y: 5px;
+                                width: 4 * 26px + 3 * 2px + 8px;
+                                height: 30px;
+                                border-radius: 6px;
+                                background: Palette.background;
+                                border-width: 1px;
+                                border-color: Palette.border;
+
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 2px;
+
+                                    Rectangle {
+                                        width: 26px;
+                                        border-radius: 4px;
+                                        background: a1.has-hover ? Palette.alternate-background : transparent;
+                                        Text {
+                                            text: item.kind == 0 ? "\u{E8E9}" : "\u{E8E5}";
+                                            font-family: "Segoe Fluent Icons";
+                                            font-size: 12px;
+                                            color: Palette.foreground;
+                                        }
+                                        a1 := TouchArea { clicked => { root.action(idx, 1); } }
                                     }
-                                    pin-ta := TouchArea { clicked => { root.pin-toggle(idx); } }
+                                    Rectangle {
+                                        width: 26px;
+                                        border-radius: 4px;
+                                        background: a2.has-hover ? Palette.alternate-background : transparent;
+                                        Text {
+                                            text: "\u{E7C3}";
+                                            font-family: "Segoe Fluent Icons";
+                                            font-size: 12px;
+                                            color: Palette.foreground;
+                                        }
+                                        a2 := TouchArea { clicked => { root.action(idx, 2); } }
+                                    }
+                                    Rectangle {
+                                        width: 26px;
+                                        border-radius: 4px;
+                                        background: a3.has-hover ? Palette.alternate-background : transparent;
+                                        Text {
+                                            text: "\u{E718}";
+                                            font-family: "Segoe Fluent Icons";
+                                            font-size: 12px;
+                                            color: item.pinned ? Palette.accent-background : Palette.foreground;
+                                        }
+                                        a3 := TouchArea { clicked => { root.pin-toggle(idx); } }
+                                    }
+                                    Rectangle {
+                                        width: 26px;
+                                        border-radius: 4px;
+                                        background: a4.has-hover ? #d1343433 : transparent;
+                                        Text {
+                                            text: "\u{E711}";
+                                            font-family: "Segoe Fluent Icons";
+                                            font-size: 12px;
+                                            color: Palette.foreground;
+                                        }
+                                        a4 := TouchArea { clicked => { root.remove(idx); } }
+                                    }
                                 }
-                                if item-ta.has-hover: Rectangle {
-                                    width: 24px; height: 24px;
-                                    border-radius: 4px;
-                                    background: del-ta.has-hover ? #d1343433 : transparent;
-                                    Text {
-                                        text: "\u{E711}";
-                                        font-family: "Segoe Fluent Icons";
-                                        font-size: 12px;
-                                        color: Palette.foreground;
-                                    }
-                                    del-ta := TouchArea { clicked => { root.remove(idx); } }
+                            }
+
+                            // 工具条功能提示
+                            Rectangle {
+                                visible: a1.has-hover || a2.has-hover || a3.has-hover || a4.has-hover;
+                                x: parent.width - self.width - 6px;
+                                y: 37px;
+                                width: tip.preferred-width + 14px;
+                                height: 20px;
+                                border-radius: 4px;
+                                background: #000000cc;
+                                tip := Text {
+                                    text: a1.has-hover ? (item.kind == 0 ? "粘贴为纯文本" : "OCR 后粘贴文字")
+                                        : (a2.has-hover ? "粘贴为临时文件"
+                                        : (a3.has-hover ? (item.pinned ? "取消固定" : "固定") : "删除"));
+                                    color: white;
+                                    font-size: 10px;
                                 }
                             }
                         }
@@ -580,15 +1163,15 @@ export component ClipboardPopup inherits Window {
 
                 HorizontalLayout {
                     Text {
-                        text: "↑↓ 选择 · Enter 粘贴 · Esc 关闭";
-                        font-size: 11px;
+                        text: "Enter 粘贴 · Ctrl+Enter 纯文本/OCR · Alt+Enter 存为文件";
+                        font-size: 10px;
                         color: Palette.foreground.with-alpha(0.45);
                         vertical-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Text {
                         text: root.items.length + " 项";
-                        font-size: 11px;
+                        font-size: 10px;
                         color: Palette.foreground.with-alpha(0.45);
                         vertical-alignment: center;
                     }
@@ -666,7 +1249,7 @@ export component OcrOverlay inherits Window {
         border-radius: 18px;
         background: #000000aa;
         hint := Text {
-            text: "拖动框选要识别的区域 · Esc / 右键取消";
+            text: "拖动框选要识别的区域 · 按住 Shift 移动选区 · Esc / 右键取消";
             color: white;
             font-size: 13px;
         }
@@ -683,6 +1266,11 @@ export component OcrOverlay inherits Window {
                 root.cy = self.mouse-y;
             }
             if (ev.kind == PointerEventKind.move && root.selecting) {
+                if (ev.modifiers.shift) {
+                    // Shift：平移整个选区而不是调整大小
+                    root.ax += self.mouse-x - root.cx;
+                    root.ay += self.mouse-y - root.cy;
+                }
                 root.cx = self.mouse-x;
                 root.cy = self.mouse-y;
             }
@@ -696,10 +1284,6 @@ export component OcrOverlay inherits Window {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                 root.cancel();
             }
-        }
-        moved => {
-            root.cx = self.mouse-x;
-            root.cy = self.mouse-y;
         }
     }
 
@@ -725,11 +1309,19 @@ export component RulerOverlay inherits Window {
 
     in property <image> shot;
     in property <float> dpr: 1.0;
+    // 0 = 矩形拖动测量，1 = 水平边缘检测，2 = 垂直边缘检测
+    in-out property <int> mode: 0;
     in-out property <bool> measuring: false;
     in-out property <length> ax;
     in-out property <length> ay;
     in-out property <length> cx;
     in-out property <length> cy;
+    // 边缘检测线端点（逻辑坐标，由 Rust 设置）
+    in property <length> la-x;
+    in property <length> la-y;
+    in property <length> lb-x;
+    in property <length> lb-y;
+    in property <string> measure-text: "";
 
     property <length> rx: Math.min(root.ax, root.cx);
     property <length> ry: Math.min(root.ay, root.cy);
@@ -737,6 +1329,8 @@ export component RulerOverlay inherits Window {
     property <length> rh: Math.max(root.ay, root.cy) - Math.min(root.ay, root.cy);
 
     callback done(length, length, length, length);
+    callback probe(length, length);   // 鼠标位置（逻辑坐标），H/V 模式下计算边缘
+    callback done-line();             // H/V 模式点击复制
     callback cancel();
 
     Image {
@@ -748,7 +1342,8 @@ export component RulerOverlay inherits Window {
 
     Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: #0000003f; }
 
-    if root.measuring: Rectangle {
+    // 矩形测量
+    if root.mode == 0 && root.measuring: Rectangle {
         x: root.rx; y: root.ry;
         width: root.rw; height: root.rh;
         border-width: 1px;
@@ -756,21 +1351,49 @@ export component RulerOverlay inherits Window {
         background: #0078d418;
     }
 
-    if root.measuring: Rectangle {
+    if root.mode == 0 && root.measuring: Rectangle {
         x: root.rx;
         y: root.ry + root.rh + 8px < root.height - 28px ? root.ry + root.rh + 8px : root.ry - 28px;
-        width: measure-text.preferred-width + 14px;
+        width: rect-text.preferred-width + 14px;
         height: 22px;
         border-radius: 5px;
         background: #000000bb;
-        measure-text := Text {
+        rect-text := Text {
             text: Math.round(root.rw / 1px * root.dpr) + " × " + Math.round(root.rh / 1px * root.dpr) + " px";
             color: white;
             font-size: 12px;
         }
     }
 
-    if !root.measuring: Rectangle {
+    // 水平 / 垂直边缘检测线
+    if root.mode != 0: Rectangle {
+        x: root.mode == 1 ? root.la-x : root.la-x - 1px;
+        y: root.mode == 1 ? root.la-y - 1px : root.la-y;
+        width: root.mode == 1 ? Math.max(root.lb-x - root.la-x, 2px) : 2px;
+        height: root.mode == 1 ? 2px : Math.max(root.lb-y - root.la-y, 2px);
+        background: #4cc2ff;
+    }
+    // 端点刻度
+    if root.mode == 1: Rectangle { x: root.la-x - 1px; y: root.la-y - 7px; width: 2px; height: 14px; background: #4cc2ff; }
+    if root.mode == 1: Rectangle { x: root.lb-x - 1px; y: root.la-y - 7px; width: 2px; height: 14px; background: #4cc2ff; }
+    if root.mode == 2: Rectangle { x: root.la-x - 7px; y: root.la-y - 1px; width: 14px; height: 2px; background: #4cc2ff; }
+    if root.mode == 2: Rectangle { x: root.la-x - 7px; y: root.lb-y - 1px; width: 14px; height: 2px; background: #4cc2ff; }
+
+    if root.mode != 0 && root.measure-text != "": Rectangle {
+        x: Math.min(Math.max(root.cx + 16px, 4px), root.width - line-text.preferred-width - 20px);
+        y: Math.min(Math.max(root.cy + 16px, 4px), root.height - 30px);
+        width: line-text.preferred-width + 14px;
+        height: 22px;
+        border-radius: 5px;
+        background: #000000bb;
+        line-text := Text {
+            text: root.measure-text;
+            color: white;
+            font-size: 12px;
+        }
+    }
+
+    Rectangle {
         x: (root.width - hint.preferred-width) / 2 - 16px;
         y: 40px;
         width: hint.preferred-width + 32px;
@@ -778,7 +1401,11 @@ export component RulerOverlay inherits Window {
         border-radius: 18px;
         background: #000000aa;
         hint := Text {
-            text: "拖动测量屏幕区域 · Esc / 右键取消";
+            text: root.mode == 0
+                ? "拖动测量屏幕区域 · Tab/H/V 切换边缘检测 · Esc / 右键取消"
+                : (root.mode == 1
+                    ? "水平边缘检测 · 点击复制 · Tab/R 切回矩形 · Esc 取消"
+                    : "垂直边缘检测 · 点击复制 · Tab/R 切回矩形 · Esc 取消");
             color: white;
             font-size: 13px;
         }
@@ -788,17 +1415,24 @@ export component RulerOverlay inherits Window {
         mouse-cursor: crosshair;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                root.measuring = true;
-                root.ax = self.mouse-x;
-                root.ay = self.mouse-y;
+                if (root.mode == 0) {
+                    root.measuring = true;
+                    root.ax = self.mouse-x;
+                    root.ay = self.mouse-y;
+                    root.cx = self.mouse-x;
+                    root.cy = self.mouse-y;
+                } else {
+                    root.done-line();
+                }
+            }
+            if (ev.kind == PointerEventKind.move) {
                 root.cx = self.mouse-x;
                 root.cy = self.mouse-y;
+                if (root.mode != 0) {
+                    root.probe(self.mouse-x, self.mouse-y);
+                }
             }
-            if (ev.kind == PointerEventKind.move && root.measuring) {
-                root.cx = self.mouse-x;
-                root.cy = self.mouse-y;
-            }
-            if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.measuring) {
+            if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.mode == 0 && root.measuring) {
                 if (root.rw > 4px && root.rh > 4px) {
                     root.done(root.rx, root.ry, root.rw, root.rh);
                 } else {
@@ -815,6 +1449,28 @@ export component RulerOverlay inherits Window {
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.cancel();
+                return accept;
+            }
+            if (event.text == Key.Tab) {
+                root.mode = Math.mod(root.mode + 1, 3);
+                root.measuring = false;
+                if (root.mode != 0) { root.probe(root.cx, root.cy); }
+                return accept;
+            }
+            if (event.text == "h" || event.text == "H") {
+                root.mode = 1;
+                root.measuring = false;
+                root.probe(root.cx, root.cy);
+                return accept;
+            }
+            if (event.text == "v" || event.text == "V") {
+                root.mode = 2;
+                root.measuring = false;
+                root.probe(root.cx, root.cy);
+                return accept;
+            }
+            if (event.text == "r" || event.text == "R") {
+                root.mode = 0;
                 return accept;
             }
             return reject;
@@ -889,7 +1545,7 @@ export component CropLockOverlay inherits Window {
         border-radius: 18px;
         background: #000000aa;
         hint := Text {
-            text: "拖动截取并钉住屏幕区域 · Esc / 右键取消";
+            text: "拖动截取并钉住屏幕区域 · 按住 Shift 移动选区 · Esc / 右键取消";
             color: white;
             font-size: 13px;
         }
@@ -906,6 +1562,10 @@ export component CropLockOverlay inherits Window {
                 root.cy = self.mouse-y;
             }
             if (ev.kind == PointerEventKind.move && root.selecting) {
+                if (ev.modifiers.shift) {
+                    root.ax += self.mouse-x - root.cx;
+                    root.ay += self.mouse-y - root.cy;
+                }
                 root.cx = self.mouse-x;
                 root.cy = self.mouse-y;
             }
@@ -946,16 +1606,20 @@ export component PickerOverlay inherits Window {
     in property <image> loupe;
     in property <string> hex-text;
     in property <string> rgb-text;
+    in property <string> fmt-text;
     in property <color> current: #000000;
     in-out property <length> mx;
     in-out property <length> my;
+    in-out property <bool> frozen: false;
 
     callback moved(length, length);
     callback picked();
+    callback zoom(int);       // +1 放大 / -1 缩小
+    callback open-editor();
     callback cancel();
 
-    property <bool> flip-x: root.mx > root.width - 200px;
-    property <bool> flip-y: root.my > root.height - 220px;
+    property <bool> flip-x: root.mx > root.width - 210px;
+    property <bool> flip-y: root.my > root.height - 260px;
 
     Image {
         x: 0; y: 0;
@@ -973,31 +1637,35 @@ export component PickerOverlay inherits Window {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                 root.cancel();
             }
-            if (ev.kind == PointerEventKind.move) {
+            if (ev.kind == PointerEventKind.move && !root.frozen) {
                 root.mx = self.mouse-x;
                 root.my = self.mouse-y;
                 root.moved(self.mouse-x, self.mouse-y);
             }
         }
+        scroll-event(ev) => {
+            root.zoom(ev.delta-y > 0px ? 1 : -1);
+            return accept;
+        }
     }
 
     // 放大镜面板
     Rectangle {
-        x: root.flip-x ? root.mx - 176px : root.mx + 20px;
-        y: root.flip-y ? root.my - 196px : root.my + 20px;
-        width: 156px;
-        height: 178px;
+        x: root.flip-x ? root.mx - 186px : root.mx + 20px;
+        y: root.flip-y ? root.my - 236px : root.my + 20px;
+        width: 166px;
+        height: 218px;
         border-radius: 8px;
         background: Palette.background;
         border-width: 1px;
-        border-color: Palette.border;
+        border-color: root.frozen ? #4cc2ff : Palette.border;
 
         VerticalLayout {
             padding: 8px;
             spacing: 6px;
 
             Rectangle {
-                height: 104px;
+                height: 108px;
                 clip: true;
                 border-radius: 4px;
                 border-width: 1px;
@@ -1026,6 +1694,14 @@ export component PickerOverlay inherits Window {
                         background: transparent;
                     }
                 }
+                if root.frozen: Rectangle {
+                    x: 4px; y: 4px;
+                    width: freeze-text.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: #000000aa;
+                    freeze-text := Text { text: "已冻结"; color: #4cc2ff; font-size: 10px; }
+                }
             }
 
             HorizontalLayout {
@@ -1042,6 +1718,16 @@ export component PickerOverlay inherits Window {
                     Text { text: root.rgb-text; font-size: 10px; color: Palette.foreground.with-alpha(0.6); }
                 }
             }
+            Text {
+                text: root.fmt-text;
+                font-size: 11px;
+                color: Palette.foreground.with-alpha(0.8);
+            }
+            Text {
+                text: "滚轮缩放 · 空格冻结 · E 编辑器";
+                font-size: 9px;
+                color: Palette.foreground.with-alpha(0.45);
+            }
         }
     }
 
@@ -1051,7 +1737,142 @@ export component PickerOverlay inherits Window {
                 root.cancel();
                 return accept;
             }
+            if (event.text == Key.Space || event.text == " ") {
+                root.frozen = !root.frozen;
+                return accept;
+            }
+            if (event.text == "e" || event.text == "E") {
+                root.open-editor();
+                return accept;
+            }
             return reject;
+        }
+    }
+}
+
+// ---------- 颜色编辑器 ----------
+
+export component ColorEditorWindow inherits Window {
+    title: "RCopy 颜色编辑器";
+    preferred-width: 420px;
+    preferred-height: 560px;
+    background: Palette.background;
+
+    in-out property <string> hex-input: "#0078D4";
+    in-out property <float> cr: 0;
+    in-out property <float> cg: 120;
+    in-out property <float> cb: 212;
+    in-out property <float> ch: 206;
+    in-out property <float> cs: 100;
+    in-out property <float> cv: 83;
+    in property <color> preview: #0078D4;
+    in property <string> hex-text: "";
+    in property <string> rgb-text: "";
+    in property <string> hsl-text: "";
+    in property <string> hsv-text: "";
+    in property <string> cmyk-text: "";
+    in property <string> copied-hint: "";
+
+    callback hex-accepted(string);
+    callback rgb-changed();
+    callback hsv-changed();
+    callback copy-format(int); // 0 HEX 1 RGB 2 HSL 3 HSV 4 CMYK
+
+    VerticalBox {
+        spacing: 10px;
+
+        HorizontalBox {
+            padding: 0;
+            spacing: 12px;
+            Rectangle {
+                width: 84px; height: 84px;
+                border-radius: 8px;
+                background: root.preview;
+                border-width: 1px;
+                border-color: Palette.border;
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 6px;
+                LineEdit {
+                    width: 120px;
+                    text <=> root.hex-input;
+                    accepted(text) => { root.hex-accepted(text); }
+                }
+                Text {
+                    text: root.copied-hint;
+                    font-size: 11px;
+                    color: Palette.accent-background;
+                }
+            }
+        }
+
+        Text { text: "RGB"; font-size: 13px; font-weight: 600; color: Palette.foreground; }
+        HorizontalBox {
+            padding: 0;
+            Text { text: "R"; width: 16px; vertical-alignment: center; color: Palette.foreground; }
+            Slider { minimum: 0; maximum: 255; value <=> root.cr; changed => { root.rgb-changed(); } }
+            Text { text: Math.round(root.cr); width: 34px; vertical-alignment: center; color: Palette.foreground; }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: "G"; width: 16px; vertical-alignment: center; color: Palette.foreground; }
+            Slider { minimum: 0; maximum: 255; value <=> root.cg; changed => { root.rgb-changed(); } }
+            Text { text: Math.round(root.cg); width: 34px; vertical-alignment: center; color: Palette.foreground; }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: "B"; width: 16px; vertical-alignment: center; color: Palette.foreground; }
+            Slider { minimum: 0; maximum: 255; value <=> root.cb; changed => { root.rgb-changed(); } }
+            Text { text: Math.round(root.cb); width: 34px; vertical-alignment: center; color: Palette.foreground; }
+        }
+
+        Text { text: "HSV"; font-size: 13px; font-weight: 600; color: Palette.foreground; }
+        HorizontalBox {
+            padding: 0;
+            Text { text: "H"; width: 16px; vertical-alignment: center; color: Palette.foreground; }
+            Slider { minimum: 0; maximum: 360; value <=> root.ch; changed => { root.hsv-changed(); } }
+            Text { text: Math.round(root.ch); width: 34px; vertical-alignment: center; color: Palette.foreground; }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: "S"; width: 16px; vertical-alignment: center; color: Palette.foreground; }
+            Slider { minimum: 0; maximum: 100; value <=> root.cs; changed => { root.hsv-changed(); } }
+            Text { text: Math.round(root.cs); width: 34px; vertical-alignment: center; color: Palette.foreground; }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: "V"; width: 16px; vertical-alignment: center; color: Palette.foreground; }
+            Slider { minimum: 0; maximum: 100; value <=> root.cv; changed => { root.hsv-changed(); } }
+            Text { text: Math.round(root.cv); width: 34px; vertical-alignment: center; color: Palette.foreground; }
+        }
+
+        Rectangle { height: 4px; }
+
+        HorizontalBox {
+            padding: 0;
+            Text { text: root.hex-text; vertical-alignment: center; font-size: 12px; color: Palette.foreground; horizontal-stretch: 1; }
+            Button { text: "复制"; clicked => { root.copy-format(0); } }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: root.rgb-text; vertical-alignment: center; font-size: 12px; color: Palette.foreground; horizontal-stretch: 1; }
+            Button { text: "复制"; clicked => { root.copy-format(1); } }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: root.hsl-text; vertical-alignment: center; font-size: 12px; color: Palette.foreground; horizontal-stretch: 1; }
+            Button { text: "复制"; clicked => { root.copy-format(2); } }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: root.hsv-text; vertical-alignment: center; font-size: 12px; color: Palette.foreground; horizontal-stretch: 1; }
+            Button { text: "复制"; clicked => { root.copy-format(3); } }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: root.cmyk-text; vertical-alignment: center; font-size: 12px; color: Palette.foreground; horizontal-stretch: 1; }
+            Button { text: "复制"; clicked => { root.copy-format(4); } }
         }
     }
 }
@@ -1066,10 +1887,28 @@ export component OcrResultWindow inherits Window {
 
     in-out property <string> result-text;
     in property <string> status-text;
+    in property <string> note-text: "";
+    in property <bool> failed: false;
     callback copy-clicked();
+    callback retry-clicked();
 
     VerticalBox {
         spacing: 8px;
+        if root.note-text != "": Rectangle {
+            background: #9d5d0022;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #9d5d00;
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    text: "⚠ " + root.note-text;
+                    color: Palette.foreground;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
         edit := TextEdit {
             text <=> root.result-text;
             vertical-stretch: 1;
@@ -1080,13 +1919,19 @@ export component OcrResultWindow inherits Window {
             Text {
                 text: root.status-text;
                 font-size: 12px;
-                color: Palette.foreground.with-alpha(0.6);
+                color: root.failed ? #d13438 : Palette.foreground.with-alpha(0.6);
                 vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
             }
-            Rectangle { horizontal-stretch: 1; }
+            if root.failed: Button {
+                text: "重试";
+                clicked => { root.retry-clicked(); }
+            }
             Button {
                 text: "复制全部";
                 primary: true;
+                enabled: root.result-text != "";
                 clicked => { root.copy-clicked(); }
             }
         }
@@ -1097,13 +1942,14 @@ export component OcrResultWindow inherits Window {
 
 export component ShortcutGuideWindow inherits Window {
     title: "RCopy 快捷键";
-    preferred-width: 560px;
-    preferred-height: 560px;
+    preferred-width: 600px;
+    preferred-height: 620px;
     background: Palette.background;
-    forward-focus: fs;
+    forward-focus: search;
 
     in property <[ShortcutItemUI]> items;
     callback dismiss();
+    callback filter-changed(string);
 
     fs := FocusScope {
         key-pressed(event) => {
@@ -1134,6 +1980,11 @@ export component ShortcutGuideWindow inherits Window {
                 }
             }
 
+            search := LineEdit {
+                placeholder-text: "搜索快捷键…";
+                edited(text) => { root.filter-changed(text); }
+            }
+
             ListView {
                 vertical-stretch: 1;
                 for item[idx] in root.items: Rectangle {
@@ -1150,11 +2001,26 @@ export component ShortcutGuideWindow inherits Window {
                             horizontal-stretch: 1;
                             alignment: center;
                             spacing: 2px;
-                            Text {
-                                text: item.name;
-                                font-size: 14px;
-                                font-weight: 600;
-                                color: item.enabled ? Palette.foreground : Palette.foreground.with-alpha(0.45);
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: item.name;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: item.enabled ? Palette.foreground : Palette.foreground.with-alpha(0.45);
+                                }
+                                if item.section != "": Rectangle {
+                                    border-radius: 4px;
+                                    background: item.section == "Windows" ? #0078d422 : Palette.alternate-background;
+                                    width: sec-text.preferred-width + 12px;
+                                    height: 18px;
+                                    sec-text := Text {
+                                        text: item.section;
+                                        font-size: 9px;
+                                        color: Palette.foreground.with-alpha(0.7);
+                                    }
+                                }
                             }
                             Text {
                                 text: item.desc;
@@ -1187,36 +2053,208 @@ export component ShortcutGuideWindow inherits Window {
     }
 }
 
+// ---------- 命令面板 ----------
+
+export component PaletteWindow inherits Window {
+    title: "RCopyPalette";
+    no-frame: true;
+    always-on-top: true;
+    width: 480px;
+    height: 420px;
+    background: transparent;
+    forward-focus: key-handler;
+
+    in property <[CommandItemUI]> items;
+    in-out property <int> selected: 0;
+    callback execute(int);
+    callback dismiss();
+    callback filter-changed(string);
+
+    public function reset() {
+        root.selected = 0;
+        lv.viewport-y = 0;
+        search.text = "";
+        search.focus();
+    }
+
+    // 让选中项滚动进可视区（行高固定 52px）
+    function scroll-into-view() {
+        if (root.selected * 52px < -lv.viewport-y) {
+            lv.viewport-y = -root.selected * 52px;
+        }
+        if ((root.selected + 1) * 52px > lv.height - lv.viewport-y) {
+            lv.viewport-y = lv.height - (root.selected + 1) * 52px;
+        }
+    }
+
+    key-handler := FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                if (root.selected > 0) {
+                    root.selected -= 1;
+                    root.scroll-into-view();
+                }
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                if (root.selected < root.items.length - 1) {
+                    root.selected += 1;
+                    root.scroll-into-view();
+                }
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (root.items.length > 0) { root.execute(root.selected); }
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+
+                search := LineEdit {
+                    placeholder-text: "输入命令，如：截图 / 亮度 / 主题…";
+                    edited(text) => {
+                        root.selected = 0;
+                        lv.viewport-y = 0;
+                        root.filter-changed(text);
+                    }
+                    accepted(text) => {
+                        if (root.items.length > 0) { root.execute(root.selected); }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    if root.items.length == 0: Text {
+                        text: "没有匹配的命令";
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: Palette.foreground.with-alpha(0.5);
+                        font-size: 13px;
+                    }
+
+                    lv := ListView {
+                        width: 100%;
+                        height: 100%;
+                        for item[idx] in root.items: Rectangle {
+                        height: 52px;
+                        border-radius: 6px;
+                        background: root.selected == idx
+                            ? Palette.accent-background.with-alpha(0.15)
+                            : (cmd-ta.has-hover ? Palette.alternate-background : transparent);
+
+                        Rectangle {
+                            x: 0; y: parent.height * 20%;
+                            width: 3px; height: parent.height * 60%;
+                            border-radius: 1.5px;
+                            background: Palette.accent-background;
+                            opacity: root.selected == idx ? 1 : 0;
+                        }
+
+                        cmd-ta := TouchArea {
+                            clicked => { root.execute(idx); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: item.name;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                }
+                                Text {
+                                    text: item.desc;
+                                    font-size: 10px;
+                                    color: Palette.foreground.with-alpha(0.55);
+                                    overflow: elide;
+                                }
+                            }
+                            if item.keys != "": Text {
+                                text: item.keys;
+                                font-size: 11px;
+                                color: Palette.foreground.with-alpha(0.5);
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    }
+                }
+
+                HorizontalLayout {
+                    Text {
+                        text: "↑↓ 选择 · Enter 执行 · Esc 关闭";
+                        font-size: 10px;
+                        color: Palette.foreground.with-alpha(0.45);
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.items.length + " 项";
+                        font-size: 10px;
+                        color: Palette.foreground.with-alpha(0.45);
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------- 鼠标定位标记 ----------
 
 export component MouseMarkerOverlay inherits Window {
     title: "RCopyMouseMarker";
     no-frame: true;
     always-on-top: true;
-    width: 180px;
-    height: 180px;
+    width: 220px;
+    height: 220px;
     background: transparent;
 
     in property <string> label: "";
     in property <color> accent: #0078d4;
+    in property <int> radius: 72; // 圆环半径（逻辑像素）
+
+    property <length> r: Math.min(root.radius, 100) * 1px;
 
     Rectangle {
-        x: 18px;
-        y: 18px;
-        width: 144px;
-        height: 144px;
-        border-radius: 72px;
+        x: 110px - root.r;
+        y: 110px - root.r;
+        width: root.r * 2;
+        height: root.r * 2;
+        border-radius: root.r;
         border-width: 4px;
         border-color: root.accent;
         background: root.accent.with-alpha(0.12);
     }
 
     Rectangle {
-        x: 76px;
-        y: 76px;
-        width: 28px;
-        height: 28px;
-        border-radius: 14px;
+        x: 110px - 10px;
+        y: 110px - 10px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
         background: root.accent;
         border-width: 2px;
         border-color: white;
@@ -1224,7 +2262,7 @@ export component MouseMarkerOverlay inherits Window {
 
     if root.label != "": Rectangle {
         x: (root.width - label-text.preferred-width) / 2 - 10px;
-        y: 132px;
+        y: 110px + root.r + 6px;
         width: label-text.preferred-width + 20px;
         height: 24px;
         border-radius: 12px;
@@ -1251,6 +2289,7 @@ export component CropLockWindow inherits Window {
     in property <image> shot;
     in property <string> size-text;
     callback copy-clicked();
+    callback recapture-clicked();
     callback close-clicked();
 
     VerticalLayout {
@@ -1276,6 +2315,10 @@ export component CropLockWindow inherits Window {
                 Button {
                     text: "复制";
                     clicked => { root.copy-clicked(); }
+                }
+                Button {
+                    text: "重新截取";
+                    clicked => { root.recapture-clicked(); }
                 }
                 Button {
                     text: "关闭";
