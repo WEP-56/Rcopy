@@ -109,3 +109,5 @@ src/workspace.rs 工作区保存、启动与窗口位置恢复
 - OCR 使用系统内置引擎，无需联网；语言识别能力取决于当前用户已安装的 Windows OCR 语言包。
 
 
+## Linux.do
+[学ai，上L站。本项目为Fable5体验项目](https://linux.do/)
